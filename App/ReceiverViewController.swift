@@ -4249,9 +4249,6 @@ extension ReceiverViewController {
                     .action(CWL("保存当前绑定为预设…"), icon: ("square.and.arrow.down.fill", .systemBlue)) { [unowned self] in
                         self.promptSavePreset()
                     },
-                    .action(CWL("恢复默认（清空绑定与音量开关）"), icon: ("arrow.counterclockwise.circle.fill", .systemRed), destructive: true) { [unowned self] in
-                        self.confirmResetBindings()
-                    },
                 ]),
                 SettingsSection(CWL("把收到的键绑到动作"), footer: CWL("上面这些是抓包里实际收到的物理键。点右侧按钮选一个动作，选完立即生效，不用重打包、不用重启投屏。一个键都没收到时，先去「按键抓包」页确认通道是否就位。"), self.bindingRows()),
                 SettingsSection([
@@ -4312,12 +4309,23 @@ extension ReceiverViewController {
     /// 预设列表：点一行套用，左滑删除，当前生效的那行打勾。
     private func presetRows() -> [SettingsRow] {
         KeyBindingPresets.seedIfNeeded()
+        // 「恢复默认」是列表里的固定第一项：不是预设，套用后等于清空绑定并关掉音量重钉。
+        func isDefault() -> Bool {
+            KeyBindingStore.raw.isEmpty && !CarPlayInputCapture.isPinningEnabled
+        }
+        var resetRow = SettingsRow.action(CWL("恢复默认（清空绑定与音量开关）"),
+                                          icon: ("arrow.counterclockwise.circle.fill", .systemRed),
+                                          destructive: true,
+                                          detail: { isDefault() ? CWL("当前已是默认") : CWL("清空当前绑定") }) { [weak self] in
+            self?.confirmResetBindings()
+        }
+        resetRow.checked = { isDefault() }
+
         let presets = KeyBindingPresets.presets
         guard !presets.isEmpty else {
-            return [.info(CWL("已保存方案"), CWL("还没有")),
-                    .info(CWL("当前绑定"), "\(KeyBindingStore.all.count) 个键")]
+            return [resetRow, .info(CWL("已保存方案"), CWL("还没有"))]
         }
-        return presets.map { preset in
+        return [resetRow] + presets.map { preset in
             var row = SettingsRow.action(preset.name, icon: ("square.stack.3d.up.fill", .systemTeal),
                                          detail: { "\(preset.controlCount) 个键" + (preset.volumePin ? CWL(" · 含音量重钉") : "") }) { [weak self] in
                 KeyBindingPresets.apply(preset)
