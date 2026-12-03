@@ -4245,6 +4245,11 @@ extension ReceiverViewController {
                 SettingsSection(CWL("直接发送"), footer: CWL("按下就立刻发给 iPhone 的 CarPlay。这条路不依赖任何抓包结果，用来确认投屏与 HID 本身是不是通的。需投屏正在运行。"), [
                     .view(self.controlGridView())
                 ]),
+                SettingsSection(CWL("预设方案"), footer: CWL("预存整套绑定与「音量键当方向键」开关。点一行就套用，左滑删除；改完绑定后用下面那行存成新预设（同名覆盖）。"), self.presetRows() + [
+                    .action(CWL("保存当前绑定为预设…"), icon: ("square.and.arrow.down.fill", .systemBlue)) { [unowned self] in
+                        self.promptSavePreset()
+                    },
+                ]),
                 SettingsSection(CWL("把收到的键绑到动作"), footer: CWL("上面这些是抓包里实际收到的物理键。点右侧按钮选一个动作，选完立即生效，不用重打包、不用重启投屏。一个键都没收到时，先去「按键抓包」页确认通道是否就位。"), self.bindingRows()),
                 SettingsSection([
                     .action(CWL("清空全部绑定"), icon: ("trash.fill", .systemRed), destructive: true) { [unowned self] in
@@ -4301,6 +4306,56 @@ extension ReceiverViewController {
                 self?.receiver.press(control, source: CWL("测试"))
             }
         }
+    }
+
+    // MARK: 预设方案
+
+    /// 预设列表：点一行套用，左滑删除，当前生效的那行打勾。
+    private func presetRows() -> [SettingsRow] {
+        KeyBindingPresets.seedIfNeeded()
+        let presets = KeyBindingPresets.presets
+        guard !presets.isEmpty else {
+            return [.info(CWL("已保存方案"), CWL("还没有")),
+                    .info(CWL("当前绑定"), "\(KeyBindingStore.all.count) 个键")]
+        }
+        return presets.map { preset in
+            var row = SettingsRow.action(preset.name, icon: ("square.stack.3d.up.fill", .systemTeal),
+                                         detail: { "\(preset.controlCount) 个键" + (preset.volumePin ? CWL(" · 含音量重钉") : "") }) { [weak self] in
+                KeyBindingPresets.apply(preset)
+                CarPlayInputCapture.shared.note("套用预设：\(preset.name)")
+                self?.reloadKeyTestPage()
+            }
+            row.checked = { KeyBindingPresets.isActive(preset) }
+            row.onDelete = { [weak self] in
+                KeyBindingPresets.delete(named: preset.name)
+                CarPlayInputCapture.shared.note("删除预设：\(preset.name)")
+                self?.reloadKeyTestPage()
+            }
+            return row
+        }
+    }
+
+    /// 把当前绑定存成预设，名字可改，同名覆盖。
+    private func promptSavePreset() {
+        let alert = UIAlertController(title: CWL("保存当前绑定为预设"),
+                                      message: CWL("同名会覆盖。保存后在列表里点一行即可套用。"),
+                                      preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = CWL("方案名称")
+            field.text = "方案 \(KeyBindingPresets.presets.count + 1)"
+            field.clearButtonMode = .whileEditing
+            field.autocorrectionType = .no
+            field.autocapitalizationType = .none
+        }
+        alert.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
+        alert.addAction(UIAlertAction(title: CWL("保存"), style: .default) { [weak self, weak alert] _ in
+            let name = KeyBindingPresets.saveCurrent(as: alert?.textFields?.first?.text ?? "")
+            CarPlayInputCapture.shared.note("保存预设：\(name)")
+            self?.reloadKeyTestPage()
+        })
+        var presenter: UIViewController = settingsNavigation?.topViewController ?? self
+        while let next = presenter.presentedViewController { presenter = next }
+        presenter.present(alert, animated: true)
     }
 
     private func bindingRows() -> [SettingsRow] {

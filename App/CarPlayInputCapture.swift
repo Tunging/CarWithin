@@ -332,8 +332,9 @@ final class CarPlayInputCapture {
         }
     }
 
-    /// 打开开关时立刻把音量拉回中间值。
-    func applyVolumePinNow() { pinVolume() }
+    /// 打开开关/套用预设时立刻把音量拉回中间值。
+    /// 没占到 Now Playing 时不动系统音量，免得用户只是翻设置音量就被改。
+    func applyVolumePinNow() { guard nowPlaying else { return }; pinVolume() }
 
     /// 设置页上的状态文字。
     var volumePinStatus: String {
