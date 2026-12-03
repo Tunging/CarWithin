@@ -4249,13 +4249,12 @@ extension ReceiverViewController {
                     .action(CWL("保存当前绑定为预设…"), icon: ("square.and.arrow.down.fill", .systemBlue)) { [unowned self] in
                         self.promptSavePreset()
                     },
+                    .action(CWL("恢复默认（清空绑定与音量开关）"), icon: ("arrow.counterclockwise.circle.fill", .systemRed), destructive: true) { [unowned self] in
+                        self.confirmResetBindings()
+                    },
                 ]),
                 SettingsSection(CWL("把收到的键绑到动作"), footer: CWL("上面这些是抓包里实际收到的物理键。点右侧按钮选一个动作，选完立即生效，不用重打包、不用重启投屏。一个键都没收到时，先去「按键抓包」页确认通道是否就位。"), self.bindingRows()),
                 SettingsSection([
-                    .action(CWL("清空全部绑定"), icon: ("trash.fill", .systemRed), destructive: true) { [unowned self] in
-                        KeyBindingStore.clear()
-                        self.reloadKeyTestPage()
-                    },
                     .page(CWL("按键抓包"), icon: ("hand.tap.fill", .systemIndigo)) { [unowned self] in self.keyCapturePage() },
                 ]),
             ]
@@ -4351,6 +4350,23 @@ extension ReceiverViewController {
         alert.addAction(UIAlertAction(title: CWL("保存"), style: .default) { [weak self, weak alert] _ in
             let name = KeyBindingPresets.saveCurrent(as: alert?.textFields?.first?.text ?? "")
             CarPlayInputCapture.shared.note("保存预设：\(name)")
+            self?.reloadKeyTestPage()
+        })
+        var presenter: UIViewController = settingsNavigation?.topViewController ?? self
+        while let next = presenter.presentedViewController { presenter = next }
+        presenter.present(alert, animated: true)
+    }
+
+    /// 恢复默认：清空全部绑定并关掉「音量键当方向键」。已保存的预设不动，随时可以再套用。
+    private func confirmResetBindings() {
+        let alert = UIAlertController(title: CWL("恢复默认？"),
+                                      message: CWL("会清空当前全部按键绑定，并关闭「音量键当方向键」。已保存的预设不会删，之后可以再套用。"),
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
+        alert.addAction(UIAlertAction(title: CWL("清空"), style: .destructive) { [weak self] _ in
+            KeyBindingStore.clear()
+            CarPlayInputCapture.isPinningEnabled = false
+            CarPlayInputCapture.shared.note("恢复默认：已清空绑定并关闭音量重钉")
             self?.reloadKeyTestPage()
         })
         var presenter: UIViewController = settingsNavigation?.topViewController ?? self
