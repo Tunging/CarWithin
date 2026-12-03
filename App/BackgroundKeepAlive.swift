@@ -24,6 +24,8 @@ final class BackgroundKeepAlive {
     private var observers: [NSObjectProtocol] = []
     private var watchdog: Timer?
     private var restarts = 0
+    /// 按键抓包占用音频会话时，这里让位：不再碰类别、不再起第二个静音播放。
+    private var yielding = false
     private(set) var isRunning = false
     var onLog: ((String) -> Void)?
 
@@ -56,13 +58,13 @@ final class BackgroundKeepAlive {
                 self?.revive(reason: CWL("系统媒体服务重置"))
             },
             center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
-                guard let self, self.isRunning, self.player?.isPlaying != true else { return }
+                guard let self, self.isRunning, !self.yielding, self.player?.isPlaying != true else { return }
                 self.revive(reason: CWL("音频路由变化"))
             }
         ]
         // Catches every other way the player can be stopped (session deactivated, category change).
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
-            guard let self, self.isRunning, self.player?.isPlaying != true else { return }
+            guard let self, self.isRunning, !self.yielding, self.player?.isPlaying != true else { return }
             self.revive(reason: CWL("检测到静音播放已停止"))
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -85,7 +87,7 @@ final class BackgroundKeepAlive {
     }
 
     private func revive(reason: String) {
-        guard isRunning else { return }
+        guard isRunning, !yielding else { return }
         restarts += 1
         let ok = play(reason: reason)
         // Log the first few and then every 10th so a flapping session cannot flood the log.
@@ -95,6 +97,8 @@ final class BackgroundKeepAlive {
     }
 
     private func play(reason: String?) -> Bool {
+        // 按键抓包在抢 Now Playing：它会自己放静音并要求非混音会话，这里什么都不做。
+        guard !yielding else { return true }
         do {
             let session = AVAudioSession.sharedInstance()
             if reason == nil {
@@ -140,6 +144,25 @@ final class BackgroundKeepAlive {
         wav.append(Data(count: Int(dataBytes)))
         return wav
     }()
+
+    /// 按键抓包开始抢占 Now Playing：停掉自己的播放并放弃"会话归我"，
+    /// 否则这里会把会话重新变回混音（混音会话永远不会是"正在播放"，媒体键就收不到）。
+    func yieldToKeyCapture() {
+        guard isRunning else { return }
+        yielding = true
+        Self.setHolding(false)
+        player?.stop()
+        player = nil
+        onLog?(CWL("后台保持已让位给按键抓包"))
+    }
+
+    /// 按键抓包停止后再把静音保活拿回来。
+    func resumeAfterKeyCapture(reason: String = CWL("按键抓包已停止")) {
+        guard isRunning, yielding else { return }
+        yielding = false
+        Self.setHolding(true)
+        revive(reason: reason)
+    }
 
     deinit { stop() }
 }

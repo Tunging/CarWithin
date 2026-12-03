@@ -17,6 +17,7 @@ final class CarLinkRelay {
     private var fps = 30
     private let maximumQueuedBytes = 2 * 1024 * 1024
     var onState: ((String) -> Void)?
+    var onLog: ((String) -> Void)?
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
     var onKeyframe: (() -> Void)?
@@ -184,9 +185,17 @@ final class CarLinkRelay {
         case 17:
             let keys: [CarPlayControl] = [.home, .back, .select, .knobPrevious, .knobNext, .knobPrevious,
                                           .knobNext, .playPause, .next, .previous, .siri]
-            if payload.count == 3, payload[1] == 0, payload[2] == 1, Int(payload[0]) < keys.count {
-                onControl?(keys[Int(payload[0])])
+            let index = payload.first.map { Int($0) } ?? -1
+            guard payload.count == 3, payload[1] == 0, payload[2] == 1 else {
+                // 中继送来的按键帧与预期不同：留原始字节，便于补协议。
+                onLog?("中继按键帧格式未知 \(payload.count) 字节: \(payload.map { String(format: "%02X", $0) }.joined(separator: " "))")
+                break
             }
+            guard keys.indices.contains(index) else {
+                onLog?("中继按键索引 \(index) 超出映射范围 0…\(keys.count - 1)，已忽略")
+                break
+            }
+            onControl?(keys[index])
         default: break
         }
     }

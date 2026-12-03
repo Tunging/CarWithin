@@ -713,8 +713,13 @@ private final class Session {
             do { try touch(message.payload, raw: message.id == 425998) }
             catch { log?(CWL("忽略无效触控数据")) }
         case 425992:
-            guard authenticated, let code = try? proto().number(1), let control = Self.control(forKey: code) else { break }
-            onControl?(control)
+            guard authenticated, let code = try? proto().number(1) else { break }
+            if let control = Self.control(forKey: code) {
+                onControl?(control)
+            } else {
+                // 未映射的车机按键：只记录，用来补齐键集（不给车机回包）。
+                log?("车机按键 key=\(code) 未映射，已忽略")
+            }
         default:
             // Empty keepalives and unknown extension messages need no reply.
             break

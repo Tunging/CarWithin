@@ -55,11 +55,11 @@ final class CfmotoOutput {
 
     func start(localAddress: String, targetAddress: String, phone: TailingPhoneInfo, profile: CfmotoProfile,
                onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
-               requestKeyframe: @escaping () -> Void, onGiveUp: (() -> Void)? = nil) {
+               requestKeyframe: @escaping () -> Void) {
         stop()
         let next = Session(queue: queue, localAddress: localAddress, targetAddress: targetAddress,
                            phone: phone, profile: profile,
-                           onState: onState, onLog: onLog, requestKeyframe: requestKeyframe, onGiveUp: onGiveUp)
+                           onState: onState, onLog: onLog, requestKeyframe: requestKeyframe)
         session = next
         next.start()
     }
@@ -82,7 +82,6 @@ final class CfmotoOutput {
         let onState: (String) -> Void
         let onLog: (String) -> Void
         let requestKeyframe: () -> Void
-        let onGiveUp: (() -> Void)?
         private let lock = NSLock()
         private var cancelled = false
         private var acceptingFrames = true
@@ -117,7 +116,7 @@ final class CfmotoOutput {
 
         init(queue: DispatchQueue, localAddress: String, targetAddress: String, phone: TailingPhoneInfo,
              profile: CfmotoProfile, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
-             requestKeyframe: @escaping () -> Void, onGiveUp: (() -> Void)? = nil) {
+             requestKeyframe: @escaping () -> Void) {
             self.queue = queue
             self.localAddress = localAddress
             self.targetAddress = targetAddress
@@ -130,7 +129,6 @@ final class CfmotoOutput {
             self.onState = onState
             self.onLog = onLog
             self.requestKeyframe = requestKeyframe
-            self.onGiveUp = onGiveUp
         }
 
         func start() {
@@ -139,16 +137,23 @@ final class CfmotoOutput {
                 var retryAttempt = 0
                 let retryDelays = [1.5, 3.0, 5.0]
                 var disconnectedSince: TimeInterval?
+                var waitingNoticeAt: TimeInterval = 0
                 let identityProvider: () throws -> TailingIdentity =
                     profile.pxcVariant == .ns150la ? NS150LAIdentity.load : TailingIdentity.load
                 while active {
                     var attemptAddress = localAddress
-                    if profile.pxcVariant.usesWakeProbe, let since = disconnectedSince {
-                        if reconnectExpired(since: since) { break }
-                        guard let current = PxcConnection.ns150laRetryAddress(
-                            initial: localAddress, current: ReceiverConfiguration.wifiIPv4Address()) else {
-                            report("等待重新连接仪表 Wi-Fi…")
-                            sleepWhileActive(retryDelays[0])
+                    // 掉网后本机地址可能已经不存在（bind 报 49）。之前这里只对 NS150 系列重新解析，
+                    // 春风这类普通 PXC 一直拿旧地址撞，3 分钟后就放弃并停掉 CarPlay。
+                    // 现在：一旦断开就每次重新解析本机地址；取不到就等，不在死地址上反复撞。
+                    if let since = disconnectedSince {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if now - waitingNoticeAt >= 60 {
+                            waitingNoticeAt = now
+                            onLog("\(profile.label)已断开 \(Int(now - since)) 秒，仍在等仪表 Wi-Fi（CarPlay 保持运行）")
+                            report("\(profile.label)等待仪表 Wi-Fi…")
+                        }
+                        guard let current = ReceiverConfiguration.wifiIPv4Address() else {
+                            sleepWhileActive(now - since >= 180 ? 10 : retryDelays[0])
                             continue
                         }
                         attemptAddress = current
@@ -246,11 +251,13 @@ final class CfmotoOutput {
                                 break
                             }
                             let now = ProcessInfo.processInfo.systemUptime
-                            if disconnectedSince == nil { disconnectedSince = now }
+                            if disconnectedSince == nil { disconnectedSince = now; waitingNoticeAt = now }
                             clearConnection(conn)
                             conn.close()
-                            if let since = disconnectedSince, reconnectExpired(since: since, now: now) { break }
-                            let delay = retryDelays[min(retryAttempt, retryDelays.count - 1)]
+                            // 断开超过 3 分钟就把重试间隔拉到 10 秒，但**永不放弃**：
+                            // Wi-Fi 回来自动续，CarPlay 会话不被牵连。
+                            let downFor = disconnectedSince.map { now - $0 } ?? 0
+                            let delay = downFor >= 180 ? 10.0 : retryDelays[min(retryAttempt, retryDelays.count - 1)]
                             retryAttempt += 1
                             onLog("\(profile.label)输出中断（\(error.localizedDescription)），\(String(format: "%.1f", delay)) 秒后自动重连（第 \(retryAttempt) 次）")
                             report("\(profile.label)断开，正在重连…")
@@ -268,13 +275,8 @@ final class CfmotoOutput {
 
         private var active: Bool { lock.withLock { !cancelled } }
 
-        private func reconnectExpired(since: TimeInterval, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-            guard now - since >= 180 else { return false }
-            onLog("\(profile.label)连续 3 分钟无法连接仪表，已自动停止以节省后台资源")
-            report("\(profile.label)持续连接失败，已自动停止")
-            onGiveUp?()
-            return true
-        }
+        // 注：以前这里有个 3 分钟就放弃、并调 onGiveUp 停掉整个 CarPlay 的开关。
+        // 骑行中 Wi-Fi 抖一下就会把投屏彻底关掉，已经去掉；现在只停视频输出、一直重试。
 
         private func installConnection(_ next: PxcConnection) -> Bool {
             let previous: PxcConnection? = lock.withLock {

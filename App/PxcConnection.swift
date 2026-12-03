@@ -414,7 +414,8 @@ final class PxcConnection: @unchecked Sendable {
         case Command.queryTime where variant.usesWakeProbe:
             try reply(socket, request, payload: Self.timePayload())
         default:
-            log(String(format: "\(dashboard) 控制通道未命名命令 0x%08x（%d 字节）",
+            let head = request.payload.prefix(24).map { String(format: "%02x", $0) }.joined(separator: " ")
+            log(String(format: "\(dashboard) 控制通道未命名命令 0x%08x（%d 字节，头部 \(head.isEmpty ? "无" : head)）",
                        request.command, request.payload.count))
             if (variant == .ns125la || variant == .ns150gx25 || variant == .qj600RS || variant == .yilianTravel), Self.needsGenericAck(request.command) {
                 try reply(socket, request, payload: Data())
@@ -622,8 +623,13 @@ final class PxcConnection: @unchecked Sendable {
             condition.broadcast()
             condition.unlock()
         default:
-            log(String(format: "\(dashboard) 媒体通道 TCP%d 未命名命令 %d（%d 字节）",
-                       Int(port), Int(request.command), request.payload.count))
+            let head = request.payload.prefix(32).map { String(format: "%02x", $0) }.joined(separator: " ")
+            log("\(dashboard) 媒体通道 TCP\(Int(port)) 未命名命令 \(Int(request.command))（\(request.payload.count) 字节，头部 \(head.isEmpty ? "无" : head)）")
+            if Int(request.command) == 32, request.payload.count >= 8 {
+                // cmdType 32 是 opencfmoto 记录的触摸帧。这台仪表如果也发，就可能是按键复用该命令。
+                let payload = request.payload
+                log("\(dashboard) 疑似触摸帧 action=\(payload.uint16LE(0)) x=\(payload.uint16LE(2)) y=\(payload.uint16LE(4)) pointer=\(payload.uint16LE(6))")
+            }
         }
     }
 

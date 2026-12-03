@@ -146,7 +146,7 @@ final class NativeReceiver {
             self.videoOutput.onKeyframeRequest = { [weak self] in self?.requestKeyFrame(reason: $0) }
             self.displaySize = (configuration.width, configuration.height)
             self.videoOutput.onTouches = { [weak self] source, points in self?.touches(source: source, points) }
-            self.videoOutput.onControl = { [weak self] in self?.press($0) }
+            self.videoOutput.onControl = { [weak self] in self?.press($0, source: "浏览器") }
             self.videoOutput.onDisplay = { [weak self] display, viewerID in
                 DispatchQueue.main.async { self?.onBrowserDisplay?(display, viewerID) }
             }
@@ -197,10 +197,7 @@ final class NativeReceiver {
                 output.start(localAddress: configuration.address, targetAddress: target, phone: phone, profile: profile,
                              onState: { [weak self] in self?.onCfmotoState?($0) },
                              onLog: { [weak self] in self?.log($0) },
-                             requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "春风解码恢复") },
-                             onGiveUp: { [weak self] in
-                                 self?.queue.async { [weak self] in self?.fail("春风仪表持续连接失败超过 3 分钟，已停止 CarPlay") }
-                             })
+                             requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "春风解码恢复") })
             }
             if let profile = configuration.motorcycleProfile {
                 let address = configuration.motorcycleAddress ?? ""
@@ -213,22 +210,15 @@ final class NativeReceiver {
                 } else if profile.transport == .kove24 {
                     self.kove24.start(localAddress: configuration.address, profile: Kove800XProfile(topPadding: 110),
                         onState: state, onLog: log, onControl: { [weak self] control in
-                            self?.queue.async { [weak self] in self?.press(control) }
+                            self?.queue.async { [weak self] in self?.press(control, source: "凯越车把") }
                         }, requestKeyframe: keyframe)
                 } else if profile.transport == .easyConn {
                     let phone = configuration.tailingPhoneInfo ?? TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
                         versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
                         model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
                         width: configuration.width, height: configuration.height, rotation: 1)
-                    let generation = self.generation
-                    let onGiveUp: (() -> Void)? = profile == .ns150la ? { [weak self] in
-                        self?.queue.async { [weak self] in
-                            guard let self, self.generation == generation else { return }
-                            self.fail("NS150LA 仪表持续连接失败超过 3 分钟，已停止 CarPlay")
-                        }
-                    } : nil
                     self.motorcyclePXC.start(localAddress: configuration.address, targetAddress: address, phone: phone,
-                        profile: profile.pxcProfile, onState: state, onLog: log, requestKeyframe: keyframe, onGiveUp: onGiveUp)
+                        profile: profile.pxcProfile, onState: state, onLog: log, requestKeyframe: keyframe)
                 } else if profile.transport == .kove450RRH264 {
                     // Connect this push sender only when an authenticated video source exists.
                     let token = self.koveVideoSource.currentRevision
@@ -279,7 +269,7 @@ final class NativeReceiver {
                 self.carLife.onLog = { [weak self] in self?.log($0) }
                 self.carLife.onState = { [weak self] in self?.onCarLifeState?($0) }
                 self.carLife.onTouches = { [weak self] in self?.touches(source: "carlife", $0) }
-                self.carLife.onControl = { [weak self] in self?.press($0) }
+                self.carLife.onControl = { [weak self] in self?.press($0, source: "CarLife 车机") }
                 self.carLife.onKeyframeRequest = { [weak self] in self?.requestKeyFrame(reason: $0) }
                 self.carLife.start(targetAddress: configuration.carLifeAddress, width: configuration.width,
                                    height: configuration.height, fps: configuration.maxFPS)
@@ -290,7 +280,8 @@ final class NativeReceiver {
                     DispatchQueue.main.async { [weak self] in self?.onCarLinkState?(status) }
                 }
                 self.carLink.onTouches = { [weak self] in self?.touches(source: "carlink-relay", $0) }
-                self.carLink.onControl = { [weak self] in self?.press($0) }
+                self.carLink.onLog = { [weak self] in self?.log($0) }
+                self.carLink.onControl = { [weak self] in self?.press($0, source: "CarLink 中继") }
                 self.carLink.onKeyframe = { [weak self] in self?.requestKeyFrame(reason: CWL("CarLink 中继")) }
                 self.carLink.start(host: address, port: ReceiverConfiguration.carLinkRelayPort, fps: configuration.maxFPS)
             }
@@ -411,21 +402,22 @@ final class NativeReceiver {
             self.activeMedia?.touch(contacts)
         }
     }
-    func press(_ control: CarPlayControl) {
+    /// `source` 只用于按键诊断日志（车机/中继/车把/浏览器/面板），不参与发送决策。
+    func press(_ control: CarPlayControl, source: String) {
         queue.async { [weak self] in
-            guard let self, let media = self.activeMedia else { self?.log(CWL("CarPlay 尚未连接，无法发送「{1}」", [String(describing: control.title)])); return }
-            let knobUp = CarPlayInfo.knobReport()
-            switch control {
-            case .home: media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(home: true), release: knobUp)
-            case .back: media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(back: true), release: knobUp)
-            case .select: media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(select: true), release: knobUp)
-            case .knobPrevious: media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(wheel: -1), release: knobUp)
-            case .knobNext: media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(wheel: 1), release: knobUp)
-            case .previous: media.pressHID(CarPlayInfo.HID.media, Data([CarPlayInfo.MediaKey.previous.rawValue]), release: Data([0]))
-            case .playPause: media.pressHID(CarPlayInfo.HID.media, Data([CarPlayInfo.MediaKey.playPause.rawValue]), release: Data([0]))
-            case .next: media.pressHID(CarPlayInfo.HID.media, Data([CarPlayInfo.MediaKey.next.rawValue]), release: Data([0]))
-            case .siri: media.requestSiri()
-            case .hookSwitch: media.pressHID(CarPlayInfo.HID.telephony, Data([CarPlayInfo.TelephonyKey.hookSwitch.rawValue]), release: Data([0]))
+            guard let self else { return }
+            let action = CarPlayKeyAction.make(control)
+            guard let media = self.activeMedia else {
+                self.log(CarPlayKeyDiagnostics.line(source: source, control: control, action: action, sent: false))
+                self.log(CWL("CarPlay 尚未连接，无法发送「{1}」", [String(describing: control.title)]))
+                return
+            }
+            self.log(CarPlayKeyDiagnostics.line(source: source, control: control, action: action, sent: true))
+            switch action {
+            case let .hid(device, _, report, release):
+                media.pressHID(device, report, release: release)
+            case .siri:
+                media.requestSiri()
             }
         }
     }

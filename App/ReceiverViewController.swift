@@ -326,6 +326,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var startupHintGeneration = UUID()
     private let connectionHelp = UILabel()
     private let logView = UITextView()
+    /// 按键抓包页的实时列表（弱引用：页面关了就不刷）。
+    private weak var captureTextView: UITextView?
+    /// 按键测试页，用来在绑定变化时局部 reload。
+    private weak var keyTestPageController: SettingsPageController?
     private let videoSurface = H264Surface()
     private let inlineVideoContainer = UIView()
     private var inlineVideoConstraints: [NSLayoutConstraint] = []
@@ -549,11 +553,32 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        // 按键抓包：1 AVRCP / 2 音频路由 / 3 手柄，统一汇到面板与诊断文件。
+        CarPlayInputCapture.shared.onLine = { [weak self] in self?.log($0) }
+        // MPVolumeView 必须在视图层级里，重钉系统音量才有滑杆可用。
+        CarPlayInputCapture.shared.attachVolumeControl(to: view)
+        // 抓包抢占「正在播放」时让后台保活让出音频会话，否则它会再把会话改回混音。
+        CarPlayInputCapture.shared.onClaimChanged = { [weak self] claiming in
+            guard let self else { return }
+            if claiming { self.keepAlive.yieldToKeyCapture() }
+            else { self.keepAlive.resumeAfterKeyCapture() }
+        }
+        // 绑定层：抓到的物理键 → 现场选定的 CarPlay 动作，立即生效。
+        CarPlayInputCapture.shared.onKey = { [weak self] key in
+            guard let self, let control = KeyBindingStore.control(for: key.id) else { return }
+            for _ in 0..<key.repeats {
+                self.receiver.press(control, source: "绑定 \(key.label)")
+            }
+        }
         title = "CarWithin"
         navigationItem.largeTitleDisplayMode = .never
         view.backgroundColor = .systemGroupedBackground
         navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "gearshape.fill"), style: .plain, target: self, action: #selector(toggleSettings))
         navigationItem.rightBarButtonItem?.accessibilityLabel = CWL("设置")
+        let captureButton = UIBarButtonItem(image: UIImage(systemName: "hand.tap.fill"), style: .plain,
+                                            target: self, action: #selector(openKeyCapture))
+        captureButton.accessibilityLabel = CWL("按键抓包")
+        navigationItem.rightBarButtonItems = [navigationItem.rightBarButtonItem, captureButton].compactMap { $0 }
         locationManager.delegate = self
         heading.font = .systemFont(ofSize: 32, weight: .bold)
         heading.numberOfLines = 0
@@ -1238,6 +1263,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         UserDefaults.standard.set(appearanceControl.selectedSegmentIndex, forKey: "carPlayAppearance")
         applyAppearance()
     }
+    /// 按键抓包第 4 条通道：车机/遥控若以硬件键盘身份发方向键，会到这里。
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let keys = presses.compactMap(\.key)
+        if !keys.isEmpty {
+            let codes = keys.map { String($0.keyCode.rawValue) }.joined(separator: ",")
+            let characters = keys.compactMap { $0.charactersIgnoringModifiers }.joined(separator: ",")
+            log("[抓包] 硬件键盘 keyCode=\(codes) 字符=\(characters.isEmpty ? "无" : characters)")
+            keys.forEach { CarPlayInputCapture.shared.keyFromKeyboard(code: $0.keyCode.rawValue, characters: characters) }
+        }
+        super.pressesBegan(presses, with: event)
+    }
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         if #unavailable(iOS 17.0) { applyAppearance() }
@@ -1262,7 +1298,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(textStyle: .body)
         let button = UIButton(configuration: configuration, primaryAction: UIAction { [weak self] _ in
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            self?.receiver.press(control)
+            self?.receiver.press(control, source: "面板按钮")
         })
         button.accessibilityLabel = control.title
         button.showsLargeContentViewer = true; button.largeContentTitle = control.title
@@ -1513,6 +1549,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         config.carLifeAddress = !config.carLifeEnabled || carLifeAddress.isEmpty ? nil : carLifeAddress
     }
     @objc private func toggleSettings() { revealSettings() }
+    @objc private func openKeyCapture() {
+        revealSettings()
+        guard let navigation = settingsNavigation else { return }
+        if navigation.topViewController?.title == CWL("按键抓包") { return }
+        navigation.pushViewController(keyCapturePage(), animated: false)
+    }
     @objc private func driveChanged() {
         UserDefaults.standard.set(driveControl.selectedSegmentIndex == 1, forKey: "rightHandDrive")
     }
@@ -1862,6 +1904,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard saveSettings(config) else { return }
             if keepAliveSwitch.isOn { keepAlive.start() }
             view.endEditing(true); running = true; modeControl.isEnabled = false; setEditing(false)
+            CarPlayInputCapture.shared.beginIfEnabled()
             antBMS.recordingVehicleName = headUnitOutput.selectedTitle
             antBMS.setReceiving(true)
             receiverPicker.isEnabled = false; receiverBrowser.stop()
@@ -1903,6 +1946,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if keepAliveSwitch.isOn { keepAlive.start() }
             view.endEditing(true)
             running = true; modeControl.isEnabled = false; setEditing(false)
+            CarPlayInputCapture.shared.beginIfEnabled()
             antBMS.recordingVehicleName = headUnitOutput.selectedTitle
             antBMS.setReceiving(true)
             startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
@@ -1949,6 +1993,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if keepAliveSwitch.isOn { keepAlive.start() }
         view.endEditing(true)
         running = true; modeControl.isEnabled = false; setEditing(false)
+        CarPlayInputCapture.shared.beginIfEnabled()
         antBMS.recordingVehicleName = headUnitOutput.selectedTitle
         antBMS.setReceiving(true)
         startButton.setTitle(CWL("停止接收"), for: .normal)
@@ -2131,6 +2176,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         updateAirPlayStatus(CWL("等待启动 CarPlay。"))
         updateCarLifeStatus(CWL("等待启动 CarPlay。"))
         running = false
+        CarPlayInputCapture.shared.end()
         sessionHasVehicleButton = false
         screenAdaptation?.cancel(); screenAdaptation = nil
         reportedScreen = nil; primaryViewer = nil; pendingRestartReason = nil
@@ -2534,9 +2580,25 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
     @objc private func copyLog() { UIPasteboard.general.string = lines.joined(separator: "\n") }
+    /// 导出文件开头那段环境信息：看日志的人先靠它确认机型、输出方式和抓包状态。
+    private func diagnosticHeader() -> String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        var system = utsname(); uname(&system)
+        let machine = withUnsafeBytes(of: &system.machine) { raw -> String in
+            String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        return [
+            "App 版本：\(version)（\(build)）",
+            "系统：\(UIDevice.current.systemName) \(UIDevice.current.systemVersion) · \(UIDevice.current.model) · \(machine.isEmpty ? "-" : machine)",
+            "输出方式：\(headUnitOutput.selectedTitle)",
+            "运行中：\(running ? "是" : "否")",
+            "按键抓包：\(CarPlayInputCapture.shared.status)",
+        ].joined(separator: "\n")
+    }
     private func log(_ message: String) {
         let timestamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-        lines.append("\(timestamp)  \(message)"); if lines.count > 200 { lines.removeFirst(lines.count - 200) }
+        lines.append("\(timestamp)  \(message)"); if lines.count > 800 { lines.removeFirst(lines.count - 800) }
         if logView.window != nil {
             logView.text = lines.joined(separator: "\n")
             if !logView.text.isEmpty { logView.scrollRangeToVisible(NSRange(location: logView.text.utf16.count - 1, length: 1)) }
@@ -4059,19 +4121,11 @@ extension ReceiverViewController {
     fileprivate func logPage() -> SettingsPageController {
         let controller = page(CWL("日志")) { [unowned self] in
             [
-                SettingsSection(footer: CWL("最近 200 条，不含 Wi-Fi 密码和 MFi 私钥。"), [.view(logView)]),
+                SettingsSection(footer: CWL("面板只显示最近 800 条；导出文件是完整日志（上一份 + 当前）加环境信息，可以直接发出去。"), [.view(logView)]),
                 SettingsSection([.action(CWL("复制日志"), icon: ("doc.on.doc.fill", .systemBlue)) { [unowned self] in
                     self.copyLog(); self.alert(CWL("已复制"), CWL("日志已复制到剪贴板。"))
                 }, .action(CWL("导出诊断日志"), icon: ("square.and.arrow.up", .systemBlue)) { [unowned self] in
-                    LocalDiagnosticLog.export { [weak self] url in
-                        guard let self, let url else { return }
-                        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-                        sheet.popoverPresentationController?.sourceView = self.view
-                        sheet.popoverPresentationController?.sourceRect = CGRect(x: self.view.bounds.midX, y: self.view.bounds.midY, width: 1, height: 1)
-                        var presenter: UIViewController = self
-                        while let next = presenter.presentedViewController { presenter = next }
-                        presenter.present(sheet, animated: true)
-                    }
+                    self.exportDiagnostics()
                 }])
             ]
         }
@@ -4088,6 +4142,223 @@ extension ReceiverViewController {
             .control(CWL("检测到仪表后自动启动"), icon: ("bolt.car.fill", .systemOrange), control)
         ])
     }
+
+    // MARK: 按键抓包
+
+    private static let capturePlaceholder = CWL("还没有抓到任何按键。启动投屏后，把车把上的每个键短按 3 次、按住 2 秒、快速双击一次。")
+
+    /// 按键抓包页：说明文字 + 开关 + 实时记录 + 导出。这是抓包功能在界面上的入口。
+    fileprivate func keyCapturePage() -> SettingsPageController {
+        let capture = CarPlayInputCapture.shared
+        let toggle = UISwitch()
+        toggle.isOn = CarPlayInputCapture.isEnabledByUser
+        toggle.accessibilityLabel = CWL("记录按键事件")
+        toggle.addAction(UIAction { [weak self] _ in
+            CarPlayInputCapture.isEnabledByUser = toggle.isOn
+            if toggle.isOn {
+                capture.begin()
+                capture.note("用户在设置里开启了按键抓包")
+            } else {
+                capture.note("用户在设置里关闭了按键抓包")
+                capture.end()
+            }
+            self?.reloadCapturePage()
+        }, for: .valueChanged)
+
+        let pinSwitch = UISwitch()
+        pinSwitch.isOn = CarPlayInputCapture.isPinningEnabled
+        pinSwitch.accessibilityLabel = CWL("音量键当方向键")
+        pinSwitch.addAction(UIAction { [weak self] _ in
+            CarPlayInputCapture.isPinningEnabled = pinSwitch.isOn
+            if pinSwitch.isOn {
+                KeyBindingStore.applyVolumeDefaultsIfNeeded()
+                capture.applyVolumePinNow()
+                capture.note("音量键改为方向键（重钉音量）")
+            } else {
+                capture.note("音量键恢复成普通音量键")
+            }
+            self?.reloadCapturePage()
+        }, for: .valueChanged)
+
+        let list = UITextView()
+        list.isEditable = false
+        list.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        list.backgroundColor = .secondarySystemBackground
+        list.layer.cornerRadius = 12
+        list.text = Self.capturePlaceholder
+        list.heightAnchor.constraint(equalToConstant: 320).isActive = true
+        captureTextView = list
+        capture.onRecentChanged = { [weak self] in self?.refreshCaptureText() }
+
+        let session = AVAudioSession.sharedInstance()
+        let outputs = session.currentRoute.outputs.map { "\($0.portType.rawValue)/\($0.portName)" }.joined(separator: "、")
+        return page(CWL("按键抓包")) { [unowned self] in
+            [
+                SettingsSection(CWL("记录什么"), footer: CWL("把车机可能用来送按键的六条通道全部记下来：蓝牙 AVRCP 媒体键、音量键、音频路由与蓝牙状态、手柄 HID、硬件键盘方向键、春风 PXC 的未命名命令。只记录、不发送，不影响投屏。\n开启期间 CarWithin 会用一段静音循环占用 iPhone 的「正在播放」—— iPhone 只把 AVRCP 按键交给正在播放的 App，代价是别的 App 的音乐可能暂停。\n每次启动投屏时，按这个开关自动挂上。"), [
+                    .control(CWL("记录按键事件"), icon: ("hand.tap.fill", .systemIndigo), toggle)
+                ]),
+                SettingsSection(CWL("当前状态"), [
+                    .info(CWL("状态"), CarPlayInputCapture.shared.status),
+                    .info(CWL("音频输出"), outputs.isEmpty ? CWL("无") : outputs),
+                    .info(CWL("其它 App 在放音"), session.isOtherAudioPlaying ? CWL("是（可能被抢断）") : CWL("否")),
+                    .info(CWL("已记录"), "\(CarPlayInputCapture.shared.recentCount) 条"),
+                ]),
+                SettingsSection(CWL("音量键"), footer: CWL("这台车的车把只能通过音量变化被看到（日志里只有音量行、没有 AVRCP）。打开这个开关后，車把的 ▲▼ 不再改音量：每次按下都被设回 50%，只当按键用。\n默认 ▲ = 上一项、▼ = 下一项，动作可在「按键测试」页改。\niOS 没有公开的改音量 API，只能借 MPVolumeView 的内部滑杆，属于 App 审核 2.5.9 的风险点。"), [
+                    .control(CWL("音量键当方向键用（重钉音量）"), icon: ("speaker.slash.fill", .systemOrange), pinSwitch),
+                    .info(CWL("音量重钉"), CarPlayInputCapture.shared.volumePinStatus),
+                ]),
+                SettingsSection(CWL("实时记录"), footer: CWL("只保留最近 400 条。完整内容在「日志」页和导出的诊断文件里。"), [.view(list)]),                SettingsSection([
+                    .page(CWL("按键测试（直接发送 / 现场绑定）"), icon: ("keyboard.fill", .systemIndigo)) { [unowned self] in
+                        self.keyTestPage()
+                    },
+                    .action(CWL("导出诊断日志"), icon: ("square.and.arrow.up", .systemBlue)) { [unowned self] in
+                        self.exportDiagnostics()
+                    },
+                    .action(CWL("清空实时记录"), icon: ("trash.fill", .systemRed), destructive: true) { [unowned self] in
+                        CarPlayInputCapture.shared.clearRecent()
+                        self.refreshCaptureText()
+                    },
+                ]),
+            ]
+        }
+    }
+
+    private func refreshCaptureText() {
+        guard let list = captureTextView else { return }
+        let text = CarPlayInputCapture.shared.recentText
+        list.text = text.isEmpty ? Self.capturePlaceholder : text
+        if !text.isEmpty { list.scrollRangeToVisible(NSRange(location: list.text.utf16.count - 1, length: 1)) }
+    }
+
+    private func reloadCapturePage() {
+        (settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+        refreshCaptureText()
+    }
+
+    // MARK: 按键测试（车旁随手试）
+
+    /// 按键测试页：直接发送（不依赖抓包） + 现场把抓到的键绑到动作上。
+    fileprivate func keyTestPage() -> SettingsPageController {
+        let capture = CarPlayInputCapture.shared
+        let controller = page(CWL("按键测试")) { [unowned self] in
+            [
+                SettingsSection(CWL("直接发送"), footer: CWL("按下就立刻发给 iPhone 的 CarPlay。这条路不依赖任何抓包结果，用来确认投屏与 HID 本身是不是通的。需投屏正在运行。"), [
+                    .view(self.controlGridView())
+                ]),
+                SettingsSection(CWL("把收到的键绑到动作"), footer: CWL("上面这些是抓包里实际收到的物理键。点右侧按钮选一个动作，选完立即生效，不用重打包、不用重启投屏。一个键都没收到时，先去「按键抓包」页确认通道是否就位。"), self.bindingRows()),
+                SettingsSection([
+                    .action(CWL("清空全部绑定"), icon: ("trash.fill", .systemRed), destructive: true) { [unowned self] in
+                        KeyBindingStore.clear()
+                        self.reloadKeyTestPage()
+                    },
+                    .page(CWL("按键抓包"), icon: ("hand.tap.fill", .systemIndigo)) { [unowned self] in self.keyCapturePage() },
+                ]),
+            ]
+        }
+        keyTestPageController = controller
+        capture.onKeysChanged = { [weak self] in self?.reloadKeyTestPage() }
+        return controller
+    }
+
+    /// 十个 CarPlay 动作的测试按钮，按三列排。
+    private func controlGridView() -> UIView {
+        let controls = CarPlayControl.allCases
+        let rows = stride(from: 0, to: controls.count, by: 3).map { start -> UIStackView in
+            let row = UIStackView()
+            row.axis = .horizontal; row.distribution = .fillEqually; row.spacing = 8
+            for control in controls[start..<min(start + 3, controls.count)] {
+                var config = UIButton.Configuration.tinted()
+                config.title = control.title
+                config.image = UIImage(systemName: control.symbol)
+                config.imagePadding = 4
+                config.cornerStyle = .medium
+                config.baseForegroundColor = .systemIndigo
+                let button = UIButton(configuration: config, primaryAction: UIAction { [unowned self] _ in
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    self.receiver.press(control, source: CWL("测试"))
+                })
+                button.titleLabel?.font = .preferredFont(forTextStyle: .footnote)
+                // 长按出菜单：连发几次，用来试「去焦连续走」到底动不动。
+                button.menu = UIMenu(children: [5, 20].map { count in
+                    UIAction(title: CWL("连发 {1} 次"), image: UIImage(systemName: "repeat"),
+                             handler: { [unowned self] _ in self.send(control, times: count) })
+                })
+                row.addArrangedSubview(button)
+            }
+            while row.arrangedSubviews.count < 3 { row.addArrangedSubview(UIView()) }
+            return row
+        }
+        let stack = UIStackView(arrangedSubviews: rows)
+        stack.axis = .vertical; stack.spacing = 8
+        return stack
+    }
+
+    /// 按固定间隔连发多次，模拟"按住一个方向键让它一直走"。
+    private func send(_ control: CarPlayControl, times: Int) {
+        log(CWL("连发 {1} 次：{2}", [String(describing: times), String(describing: control.title)]))
+        for index in 0..<times {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(index) * 0.12) { [weak self] in
+                self?.receiver.press(control, source: CWL("测试"))
+            }
+        }
+    }
+
+    private func bindingRows() -> [SettingsRow] {
+        let keys = CarPlayInputCapture.shared.recentKeys
+        guard !keys.isEmpty else {
+            return [.info(CWL("已收到的键"), CWL("还没有（抓包为空）"))]
+        }
+        return keys.map { key in
+            .control(key.label, icon: ("circle.dashed", .systemGray), self.bindingButton(for: key))
+        }
+    }
+
+    private func bindingButton(for key: CarPlayInputCapture.CapturedKey) -> UIButton {
+        let current = KeyBindingStore.control(for: key.id)
+        var config = UIButton.Configuration.gray()
+        config.cornerStyle = .capsule
+        config.title = current?.title ?? CWL("未绑定")
+        let button = UIButton(configuration: config)
+        button.showsMenuAsPrimaryAction = true
+        var items: [UIMenuElement] = CarPlayControl.allCases.map { control in
+            UIAction(title: control.title, image: UIImage(systemName: control.symbol),
+                     state: current == control ? .on : .off) { [weak self] _ in
+                KeyBindingStore.set(control, for: key.id)
+                CarPlayInputCapture.shared.note("绑定：\(key.label) → \(control.title)")
+                self?.reloadKeyTestPage()
+            }
+        }
+        items.append(UIAction(title: CWL("取消绑定"), attributes: .destructive) { [weak self] _ in
+            KeyBindingStore.set(nil, for: key.id)
+            CarPlayInputCapture.shared.note("解除绑定：\(key.label)")
+            self?.reloadKeyTestPage()
+        })
+        button.menu = UIMenu(children: items)
+        return button
+    }
+
+    private func reloadKeyTestPage() {
+        guard keyTestPageController?.isViewLoaded == true else { return }
+        keyTestPageController?.reload()
+    }
+
+    /// 导出完整诊断日志（上一份 + 当前）交系统分享。
+    private func exportDiagnostics() {
+        LocalDiagnosticLog.export(header: diagnosticHeader()) { [weak self] url in
+            guard let self else { return }
+            guard let url else {
+                self.alert(CWL("无法导出"), CWL("日志文件写入失败。"))
+                return
+            }
+            let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+            sheet.popoverPresentationController?.sourceView = self.view
+            sheet.popoverPresentationController?.sourceRect = CGRect(x: self.view.bounds.midX, y: self.view.bounds.midY, width: 1, height: 1)
+            var presenter: UIViewController = self
+            while let next = presenter.presentedViewController { presenter = next }
+            presenter.present(sheet, animated: true)
+        }
+    }
+
 
     private func experimentSections() -> [SettingsSection] {
         var sections = [instrumentAutoStartSection(control: instrumentAutoStartSwitch), SettingsSection(CWL("实验性功能"), footer: CWL("检查这台 iPhone 是否允许 App 发布本机 iAP2 配件端点（本机 CarPlay 的前提）。CarPlay 运行中不能测试。"), [
@@ -4112,6 +4383,14 @@ extension ReceiverViewController {
             String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
         }
         var rows: [SettingsRow] = [
+            .page(CWL("按键测试"), icon: ("keyboard.fill", .systemIndigo), detail: { [unowned self] in
+                let count = KeyBindingStore.all.count
+                return count == 0 ? CWL("直接发送 / 现场绑定") : CWL("\(count) 条绑定")
+            }) { [unowned self] in self.keyTestPage() },
+            .page(CWL("按键抓包"), icon: ("hand.tap.fill", .systemIndigo), detail: { [unowned self] in
+                CarPlayInputCapture.shared.isRunning ? CWL("记录中")
+                    : (CarPlayInputCapture.isEnabledByUser ? CWL("未启动") : CWL("已关闭"))
+            }) { [unowned self] in self.keyCapturePage() },
             .page(CWL("日志"), icon: ("doc.text.fill", .systemGray)) { [unowned self] in self.logPage() }
         ]
         if supportsNinebotVehicle {

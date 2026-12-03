@@ -538,9 +538,18 @@ final class KoveConnection: NSObject, @unchecked Sendable {
         let value = (object["value"] as? Int) ?? (object["key"] as? Int)
             ?? (object["button"] as? Int) ?? (object["status"] as? Int) ?? -1
         let pressed = (object["status"] as? Int ?? 1) == 1 || object["value"] != nil || object["key"] != nil
-        guard pressed, (0...3).contains(value) else { return }
+        guard pressed else { return }   // 抬键先不处理：长按需要 down/up 两边，这里只留句柄
+        guard (0...3).contains(value) else {
+            // 不在 0–3 的键值：不送，但留一行，用来确认这台车把到底发哪些值。
+            onLog("凯越车把按键 value=\(value) 未映射（func=\(function) act=\(action)），已忽略")
+            return
+        }
         let now = Date()
-        guard lastHandlebarValue != value || now.timeIntervalSince(lastHandlebarAt) > 0.25 else { return }
+        guard lastHandlebarValue != value || now.timeIntervalSince(lastHandlebarAt) > 0.25 else {
+            // 这行很重要：它证明 0.25 秒去重真的在丢键（双击也会被它吐掉）。
+            onLog("凯越车把按键 value=\(value) 在 0.25 秒内重复，已丢弃")
+            return
+        }
         lastHandlebarValue = value; lastHandlebarAt = now
         let control: CarPlayControl
         switch value {
