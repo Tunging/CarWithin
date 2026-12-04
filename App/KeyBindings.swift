@@ -8,21 +8,37 @@ import Foundation
 /// 同一个物理键上的手势。目前只区分单击与双击：AVRCP 与音量通道都给不出按下/抬起，
 /// 所以拿不到长按；双击靠两次事件的时间间隔判定。
 enum KeyGesture: String, Codable, CaseIterable {
-    case single, double
+    case single, double, long
 
     var title: String {
         switch self {
         case .single: return "单击"
         case .double: return "双击"
+        case .long: return "长按"
         }
     }
 
-    /// 存储键：单击沿用裸 keyID（旧数据直接兼容），双击加 `@double` 后缀。
-    func storageKey(_ keyID: String) -> String {
-        self == .single ? keyID : keyID + "@double"
+    /// 说明用的短句，写在菜单里让人知道当前绑的是什么。
+    var storageSuffix: String? {
+        switch self {
+        case .single: return nil
+        case .double: return "@double"
+        case .long: return "@long"
+        }
     }
+
+    /// 存储键：单击沿用裸 keyID（旧数据直接兼容），双击/长按各加后缀。
+    func storageKey(_ keyID: String) -> String {
+        keyID + (storageSuffix ?? "")
+    }
+
     static func baseKeyID(_ storageKey: String) -> String {
-        storageKey.hasSuffix("@double") ? String(storageKey.dropLast(7)) : storageKey
+        for gesture in KeyGesture.allCases {
+            if let suffix = gesture.storageSuffix, storageKey.hasSuffix(suffix) {
+                return String(storageKey.dropLast(suffix.count))
+            }
+        }
+        return storageKey
     }
 }
 
@@ -60,9 +76,16 @@ enum KeyBindingStore {
         UserDefaults.standard.set(raw, forKey: defaultsKey)
     }
 
-    /// 这个键上有没有绑双击——决定单击要不要等窗口。
+    /// 这个键上有没有绑双击/长按——决定单击要不要等窗口。
     static func hasDouble(for keyID: String) -> Bool {
         control(for: keyID, gesture: .double) != nil
+    }
+    static func hasLong(for keyID: String) -> Bool {
+        control(for: keyID, gesture: .long) != nil
+    }
+    /// 单击需要等窗口吗：绑了双击或长按就得等，否则零延迟。
+    static func needsHoldWindow(for keyID: String) -> Bool {
+        hasDouble(for: keyID) || hasLong(for: keyID)
     }
 
     /// 绑定了动作的物理键个数（同一键的单击与双击只算一个）。

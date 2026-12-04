@@ -330,6 +330,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private weak var captureTextView: UITextView?
     /// 按键测试页，用来在绑定变化时局部 reload。
     private weak var keyTestPageController: SettingsPageController?
+    /// 学习模式：下一次抓到的按键直接进入绑定流程。
+    private var learningKey = false
     private let videoSurface = H264Surface()
     private let inlineVideoContainer = UIView()
     private var inlineVideoConstraints: [NSLayoutConstraint] = []
@@ -565,8 +567,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         // 绑定层：抓到的物理键 → 现场选定的 CarPlay 动作，立即生效。
         CarPlayInputCapture.shared.onKey = { [weak self] key in
-            guard let self, let control = KeyBindingStore.control(for: key.id, gesture: key.gesture) else { return }
-            let label = key.gesture == .double ? "\(key.label)（双击）" : key.label
+            guard let self else { return }
+            if self.learningKey {
+                // 学习时不执行已绑定的动作，避免"学一个键结果顺手按了别的功能"。
+                self.learningKey = false
+                CarPlayInputCapture.shared.note("学到按键：\(key.label)")
+                self.reloadKeyTestPage()
+                self.beginBinding(for: key)
+                return
+            }
+            guard let control = KeyBindingStore.control(for: key.id, gesture: key.gesture) else { return }
+            let label = key.gesture == .single ? key.label : "\(key.label)（\(key.gesture.title)）"
             for _ in 0..<key.repeats {
                 self.receiver.press(control, source: "绑定 \(label)")
             }
@@ -4246,12 +4257,25 @@ extension ReceiverViewController {
                 SettingsSection(CWL("直接发送"), footer: CWL("按下就立刻发给 iPhone 的 CarPlay。这条路不依赖任何抓包结果，用来确认投屏与 HID 本身是不是通的。需投屏正在运行。"), [
                     .view(self.controlGridView())
                 ]),
+                SettingsSection(CWL("按一下要绑的键"), footer: CWL("点下面这行开始学习，然后按一下车把上的键，抓到后直接选「手势 → 动作」，不用先在列表里找。长按只在这种键上认得出：会连发的（音量 ▲▼ 按住）、带重复的硬件键盘。AVRCP 的 ◀▶★ 一次按下只来一条，绑了长按也不会触发。"), learningKey ? [
+                    .info(CWL("正在等待按键…"), CWL("按一下车把上的键")),
+                    .action(CWL("取消学习"), icon: ("xmark.circle", .systemGray), destructive: true) { [unowned self] in
+                        self.learningKey = false
+                        self.reloadKeyTestPage()
+                    },
+                ] : [
+                    .action(CWL("开始学习：按一下车把键"), icon: ("hand.tap.fill", .systemIndigo)) { [unowned self] in
+                        self.learningKey = true
+                        CarPlayInputCapture.shared.note("开始学习按键：请按一下车把键")
+                        self.reloadKeyTestPage()
+                    },
+                ]),
                 SettingsSection(CWL("预设方案"), footer: CWL("预存整套绑定与「音量键当方向键」开关。点一行就套用，左滑删除，生效的那行打勾。套用后再改绑定，可以用「更新」写回这个方案，或者另存成新的。"), self.presetRows() + self.appliedPresetActions() + [
                     .action(CWL("保存当前绑定为预设…"), icon: ("square.and.arrow.down.fill", .systemBlue)) { [unowned self] in
                         self.promptSavePreset()
                     },
                 ]),
-                SettingsSection(CWL("每个键现在绑的是什么"), footer: CWL("套用预设后，方案里的键会先列出来——哪怕本次还没按过。实心勾 = 本次已收到，空心圈 = 本次没收到。点右侧按钮改动作，菜单里分「单击」和「双击」两组，同一键可以各绑一个。绑了双击的键，单击会等 0.28 秒确认不是双击才发出，没绑双击的键零延迟。"), self.bindingRows()),
+                SettingsSection(CWL("每个键现在绑的是什么"), footer: CWL("列表按「最近按过的排最前」排，实心勾 = 本次已收到，空心圈 = 只在预设里、本次还没按过。点右侧按钮改动作，菜单分「单击 / 双击 / 长按」三组，同一键可以各绑一个。绑了双击或长按的键，单击会等 0.28 秒确认不是双击才发出；两样都没绑的键零延迟。"), self.bindingRows()),
                 SettingsSection([
                     .page(CWL("按键抓包"), icon: ("hand.tap.fill", .systemIndigo)) { [unowned self] in self.keyCapturePage() },
                 ]),
@@ -4440,24 +4464,24 @@ extension ReceiverViewController {
 
         // 先列已绑定的键：套用预设后哪怕本次还没按过，也能立刻看到完整映射。
         // 本次收到过的排在前面，打实心勾；没收到过的用空心圈和副标题标出来。
-        let orderedIDs = boundIDs.sorted { lhs, rhs in
-            let ls = capturedIDs.contains(lhs), rs = capturedIDs.contains(rhs)
-            if ls != rs { return ls }
-            return lhs < rhs
-        }
+        // 事件主导：本次收到的键按"最近按过的排最前"，最后才是只在预设里存在的键。
+        let orderedIDs = captured.map(\.id).filter(boundIDs.contains)
+            + boundIDs.subtracting(capturedIDs).sorted()
         var rows: [SettingsRow] = [
             .info(CWL("当前绑定"), "\(boundIDs.count) 个键 · 本次已收到 \(boundIDs.filter(capturedIDs.contains).count) 个"),
         ]
         for id in orderedIDs {
             let seen = capturedIDs.contains(id)
             let doubleTitle = KeyBindingStore.control(for: id, gesture: .double)?.title
+            let longTitle = KeyBindingStore.control(for: id, gesture: .long)?.title
             var row = SettingsRow.control(label(for: id),
                                           icon: (seen ? "checkmark.circle.fill" : "circle.dashed", .systemGray),
                                           bindingButton(id: id, label: label(for: id)))
             row.subtitle = {
-                let state = seen ? CWL("本次已收到") : CWL("本次没收到 · 来自预设")
-                guard let doubleTitle else { return state }
-                return state + " · 双击 " + doubleTitle
+                var state = seen ? CWL("本次已收到") : CWL("本次没收到 · 来自预设")
+                if let doubleTitle { state += " · 双击 " + doubleTitle }
+                if let longTitle { state += " · 长按 " + longTitle }
+                return state
             }
             rows.append(row)
         }
@@ -4480,6 +4504,8 @@ extension ReceiverViewController {
             config.title = single.title
         } else if let double {
             config.title = "双击 " + double.title
+        } else if let long = KeyBindingStore.control(for: id, gesture: .long) {
+            config.title = "长按 " + long.title
         } else {
             config.title = CWL("未绑定")
         }
@@ -4488,8 +4514,60 @@ extension ReceiverViewController {
         button.menu = UIMenu(children: [
             UIMenu(title: CWL("单击"), options: .displayInline, children: gestureItems(id: id, label: label, gesture: .single)),
             UIMenu(title: CWL("双击"), children: gestureItems(id: id, label: label, gesture: .double)),
+            UIMenu(title: CWL("长按"), children: gestureItems(id: id, label: label, gesture: .long)),
         ])
         return button
+    }
+
+    /// 学到按键后：先选手势，再选动作。两步都走系统 sheet，不用在小菜单里翻。
+    private func beginBinding(for key: CarPlayInputCapture.CapturedKey) {
+        let sheet = UIAlertController(title: key.label,
+                                      message: CWL("要给哪个手势绑定动作？"),
+                                      preferredStyle: .actionSheet)
+        for gesture in KeyGesture.allCases {
+            let current = KeyBindingStore.control(for: key.id, gesture: gesture)?.title ?? CWL("未绑定")
+            sheet.addAction(UIAlertAction(title: "\(gesture.title)：\(current)", style: .default) { [weak self] _ in
+                self?.chooseAction(for: key, gesture: gesture)
+            })
+        }
+        sheet.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
+        presentSheet(sheet)
+    }
+
+    /// 第二步：给选中的手势挑一个动作。
+    private func chooseAction(for key: CarPlayInputCapture.CapturedKey, gesture: KeyGesture) {
+        let sheet = UIAlertController(title: "\(key.label) · \(gesture.title)",
+                                      message: CWL("选一个动作，选完立即生效。"),
+                                      preferredStyle: .actionSheet)
+        for control in CarPlayControl.allCases {
+            let mark = KeyBindingStore.control(for: key.id, gesture: gesture) == control ? "✓ " : ""
+            sheet.addAction(UIAlertAction(title: mark + control.title, style: .default) { [weak self] _ in
+                KeyBindingStore.set(control, for: key.id, gesture: gesture)
+                CarPlayInputCapture.shared.note("绑定：\(key.label) \(gesture.title) → \(control.title)")
+                self?.reloadKeyTestPage()
+            })
+        }
+        if KeyBindingStore.control(for: key.id, gesture: gesture) != nil {
+            sheet.addAction(UIAlertAction(title: CWL("取消绑定"), style: .destructive) { [weak self] _ in
+                KeyBindingStore.set(nil, for: key.id, gesture: gesture)
+                CarPlayInputCapture.shared.note("解除绑定：\(key.label) \(gesture.title)")
+                self?.reloadKeyTestPage()
+            })
+        }
+        sheet.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
+        presentSheet(sheet)
+    }
+
+    /// action sheet 在 iPad 上必须有锚点。
+    private func presentSheet(_ sheet: UIAlertController) {
+        var presenter: UIViewController = settingsNavigation?.topViewController ?? self
+        while let next = presenter.presentedViewController { presenter = next }
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = presenter.view
+            popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
+            popover.permittedArrowDirections = []
+        }
+        presenter.present(sheet, animated: true)
     }
 
     /// 一个手势下可选的 10 个动作（+ 取消绑定）。

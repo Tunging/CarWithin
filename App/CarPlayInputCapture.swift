@@ -51,11 +51,19 @@ final class CarPlayInputCapture {
     /// 我们自己重钉导致的音量回调，用来避掉重复计数。
     private var expectedPin: Float?
     private var pinFailedLogged = false
-    /// 双击判定：每个键上一次按下的时刻 + 还在等窗口的那次单击。
-    private struct TapState { var lastAt: Date; var pending: DispatchWorkItem? }
-    private var tapStates: [String: TapState] = [:]
-    /// 双击窗口。窗口内第二次按下算双击；只有绑了双击的键才会等这个窗口。
+    /// 一轮按键"爆发"的状态：同一次按下（含按住连发）里数几次。
+    private struct Burst {
+        var lastAt: Date
+        var count: Int
+        var pending: DispatchWorkItem?
+        var longFired: Bool
+    }
+    private var bursts: [String: Burst] = [:]
+    /// 两次事件相隔这么久以内算同一轮（按住时的连发都落在一轮里）。
     static let doubleTapWindow: TimeInterval = 0.28
+    /// 爆发内的判定：≥3 次且间隔小于这个值 → 认为按住了。
+    static let holdRepeatWindow: TimeInterval = 0.45
+
 
     /// 用户开关（默认开）。关掉后仍可手动「开始」，但下次启动投屏不会自动挂。
     static let enabledDefaultsKey = "keyCaptureEnabled"
@@ -108,26 +116,65 @@ final class CarPlayInputCapture {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let now = Date()
-            // 没绑双击的键直接发，零延迟。
-            guard KeyBindingStore.hasDouble(for: id) else {
-                self.tapStates[id] = TapState(lastAt: now, pending: nil)
-                self.emit(id: id, source: source, label: label, repeats: repeats, gesture: .single)
-                return
+            var burst = self.bursts[id] ?? Burst(lastAt: now, count: 0, pending: nil, longFired: false)
+            let gap = now.timeIntervalSince(burst.lastAt)
+            // 隔得太久，算新的一轮。
+            if burst.count > 0 && gap >= Self.holdRepeatWindow {
+                burst.pending?.cancel()
+                burst = Burst(lastAt: now, count: 0, pending: nil, longFired: false)
             }
-            if let state = self.tapStates[id], now.timeIntervalSince(state.lastAt) < Self.doubleTapWindow {
-                state.pending?.cancel()
-                self.tapStates[id] = nil
-                self.emit(id: id, source: source, label: label, repeats: repeats, gesture: .double)
-                return
+            burst.lastAt = now
+            burst.count += 1
+
+            let hasDouble = KeyBindingStore.hasDouble(for: id)
+            let hasLong = KeyBindingStore.hasLong(for: id)
+            let needsWindow = hasDouble || hasLong
+
+            switch burst.count {
+            case 1:
+                if needsWindow {
+                    // 先挂起，双击/长按都还有机会；窗口过去还没人跟上就是单击。
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.bursts[id]?.pending = nil
+                        self.emit(id: id, source: source, label: label, repeats: repeats, gesture: .single)
+                    }
+                    burst.pending = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.doubleTapWindow, execute: work)
+                } else {
+                    self.emit(id: id, source: source, label: label, repeats: repeats, gesture: .single)
+                }
+            case 2:
+                if gap < Self.doubleTapWindow, hasDouble {
+                    burst.pending?.cancel()
+                    burst.pending = nil
+                    self.emit(id: id, source: source, label: label, repeats: repeats, gesture: .double)
+                } else if needsWindow {
+                    // 间隔超过双击窗口：这次当独立的一击，重新挂窗口。
+                    burst.pending?.cancel()
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.bursts[id]?.pending = nil
+                        self.emit(id: id, source: source, label: label, repeats: repeats, gesture: .single)
+                    }
+                    burst.pending = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.doubleTapWindow, execute: work)
+                } else {
+                    self.emit(id: id, source: source, label: label, repeats: repeats, gesture: .single)
+                }
+            default:
+                if hasLong, !burst.longFired, gap < Self.holdRepeatWindow {
+                    // 同一轮里来了第三次且间隔很短：按住了。整轮只认一次长按。
+                    burst.longFired = true
+                    burst.pending?.cancel()
+                    burst.pending = nil
+                    self.emit(id: id, source: source, label: label, repeats: repeats, gesture: .long)
+                } else if !hasLong, burst.longFired == false, burst.pending == nil {
+                    // 没绑长按：继续按就继续当单击，手感才顺。
+                    self.emit(id: id, source: source, label: label, repeats: repeats, gesture: .single)
+                }
             }
-            // 第一次按下：先挂着，窗口过去还没人跟上就算单击。
-            let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.tapStates[id] = nil
-                self.emit(id: id, source: source, label: label, repeats: repeats, gesture: .single)
-            }
-            self.tapStates[id] = TapState(lastAt: now, pending: work)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.doubleTapWindow, execute: work)
+            self.bursts[id] = burst
         }
     }
 
@@ -189,8 +236,8 @@ final class CarPlayInputCapture {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
         claimWatchdog?.invalidate(); claimWatchdog = nil
-        tapStates.values.forEach { $0.pending?.cancel() }
-        tapStates.removeAll()
+        bursts.values.forEach { $0.pending?.cancel() }
+        bursts.removeAll()
         player?.stop()
         player = nil
         if nowPlaying { nowPlaying = false; onClaimChanged?(false) }
