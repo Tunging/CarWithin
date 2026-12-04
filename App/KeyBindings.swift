@@ -45,6 +45,18 @@ enum KeyBindingStore {
         UserDefaults.standard.set(raw.filter { CarPlayControl(rawValue: $0.value) != nil }, forKey: defaultsKey)
     }
 
+    /// 键标识的可读名字。预设里的键本次可能还没按过，没有现成的 label，用这个兜底。
+    static func label(for keyID: String) -> String {
+        if keyID.hasPrefix("avrcp.") { return "AVRCP " + keyID.dropFirst(6) }
+        if keyID.hasPrefix("keyboard.") { return "键盘 #" + keyID.dropFirst(9) }
+        if keyID.hasPrefix("gamepad.") { return "手柄 " + keyID.dropFirst(8) }
+        switch keyID {
+        case "volume.up": return "音量 ▲"
+        case "volume.down": return "音量 ▼"
+        default: return keyID
+        }
+    }
+
     /// 「音量键当方向键」打开时，给两个音量键补默认动作（骑手没显式设过才补）。
     /// 默认：音量 ▲ = 上一项，音量 ▼ = 下一项 —— 和车把上下键的方向一致。
     static func applyVolumeDefaultsIfNeeded() {
@@ -122,11 +134,60 @@ enum KeyBindingPresets {
         KeyBindingStore.replaceAll(preset.bindings)
         CarPlayInputCapture.isPinningEnabled = preset.volumePin
         if preset.volumePin { CarPlayInputCapture.shared.applyVolumePinNow() }
+        lastAppliedName = preset.name
     }
 
     static func delete(named name: String) {
         presets = presets.filter { $0.name != name }
+        if lastAppliedName == name { lastAppliedName = nil }
     }
+
+    // MARK: 调整已保存的方案
+
+    private static let lastAppliedKey = "keyBindingPresetsLastApplied"
+
+    /// 最近套用的方案名。骑手改过绑定后它仍是"基准"，用来判断能不能「更新」。
+    static var lastAppliedName: String? {
+        get { UserDefaults.standard.string(forKey: lastAppliedKey) }
+        set { UserDefaults.standard.set(newValue, forKey: lastAppliedKey) }
+    }
+
+    static var lastApplied: KeyBindingPreset? {
+        guard let name = lastAppliedName else { return nil }
+        return presets.first { $0.name == name }
+    }
+
+    /// 用当前绑定（含音量重钉开关）覆盖掉这个方案，名字不变。
+    static func update(_ preset: KeyBindingPreset) {
+        var list = presets
+        guard let index = list.firstIndex(where: { $0.name == preset.name }) else { return }
+        list[index] = KeyBindingPreset(name: preset.name, bindings: KeyBindingStore.raw,
+                                       volumePin: CarPlayInputCapture.isPinningEnabled)
+        presets = list
+        lastAppliedName = preset.name
+    }
+
+    /// 改名（不动绑定）。返回最终名字；空名或原名时返回 nil。
+    @discardableResult
+    static func rename(_ preset: KeyBindingPreset, to newName: String) -> String? {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != preset.name else { return nil }
+        var list = presets
+        guard let index = list.firstIndex(where: { $0.name == preset.name }) else { return nil }
+        var final = trimmed
+        var suffix = 2
+        while list.contains(where: { $0.name == final }) {
+            final = "\(trimmed) \(suffix)"
+            suffix += 1
+        }
+        list[index].name = final
+        presets = list
+        if lastAppliedName == preset.name { lastAppliedName = final }
+        return final
+    }
+
+    /// 「恢复默认」时清掉基准，避免"更新某方案"挂在已经不用的绑定上。
+    static func clearLastApplied() { lastAppliedName = nil }
 
     /// 当前绑定（含音量重钉开关）是否就等于这个预设。
     static func isActive(_ preset: KeyBindingPreset) -> Bool {

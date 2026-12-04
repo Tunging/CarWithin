@@ -4245,12 +4245,12 @@ extension ReceiverViewController {
                 SettingsSection(CWL("直接发送"), footer: CWL("按下就立刻发给 iPhone 的 CarPlay。这条路不依赖任何抓包结果，用来确认投屏与 HID 本身是不是通的。需投屏正在运行。"), [
                     .view(self.controlGridView())
                 ]),
-                SettingsSection(CWL("预设方案"), footer: CWL("预存整套绑定与「音量键当方向键」开关。点一行就套用，左滑删除；改完绑定后用下面那行存成新预设（同名覆盖）。"), self.presetRows() + [
+                SettingsSection(CWL("预设方案"), footer: CWL("预存整套绑定与「音量键当方向键」开关。点一行就套用，左滑删除，生效的那行打勾。套用后再改绑定，可以用「更新」写回这个方案，或者另存成新的。"), self.presetRows() + self.appliedPresetActions() + [
                     .action(CWL("保存当前绑定为预设…"), icon: ("square.and.arrow.down.fill", .systemBlue)) { [unowned self] in
                         self.promptSavePreset()
                     },
                 ]),
-                SettingsSection(CWL("把收到的键绑到动作"), footer: CWL("上面这些是抓包里实际收到的物理键。点右侧按钮选一个动作，选完立即生效，不用重打包、不用重启投屏。一个键都没收到时，先去「按键抓包」页确认通道是否就位。"), self.bindingRows()),
+                SettingsSection(CWL("每个键现在绑的是什么"), footer: CWL("套用预设后，方案里的键会先列出来——哪怕本次还没按过。实心勾 = 本次已收到，空心圈 = 本次没收到。点右侧按钮可以改动作，改完立即生效，不用重打包、不用重启投屏。一个键都没收到时，先去「按键抓包」页确认通道是否就位。"), self.bindingRows()),
                 SettingsSection([
                     .page(CWL("按键抓包"), icon: ("hand.tap.fill", .systemIndigo)) { [unowned self] in self.keyCapturePage() },
                 ]),
@@ -4342,6 +4342,49 @@ extension ReceiverViewController {
         }
     }
 
+    /// 已套用的方案还能怎么调整：写回（改过绑定才出现）与改名。
+    private func appliedPresetActions() -> [SettingsRow] {
+        guard let applied = KeyBindingPresets.lastApplied else { return [] }
+        var rows: [SettingsRow] = []
+        if !KeyBindingPresets.isActive(applied) {
+            rows.append(.action("更新「\(applied.name)」为当前绑定",
+                                icon: ("arrow.triangle.2.circlepath", .systemBlue)) { [unowned self] in
+                KeyBindingPresets.update(applied)
+                CarPlayInputCapture.shared.note("更新预设：\(applied.name)")
+                self.reloadKeyTestPage()
+            })
+        }
+        rows.append(.action("重命名「\(applied.name)」…", icon: ("pencil", .systemGray)) { [unowned self] in
+            self.promptRenamePreset(applied)
+        })
+        return rows
+    }
+
+    /// 改名不动绑定。
+    private func promptRenamePreset(_ preset: KeyBindingPreset) {
+        let alert = UIAlertController(title: CWL("重命名预设"),
+                                      message: "只改名字，绑定不动。",
+                                      preferredStyle: .alert)
+        alert.addTextField { field in
+            field.text = preset.name
+            field.placeholder = CWL("方案名称")
+            field.clearButtonMode = .whileEditing
+            field.autocorrectionType = .no
+            field.autocapitalizationType = .none
+        }
+        alert.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
+        alert.addAction(UIAlertAction(title: CWL("保存"), style: .default) { [weak self, weak alert] _ in
+            guard let self else { return }
+            if let name = KeyBindingPresets.rename(preset, to: alert?.textFields?.first?.text ?? "") {
+                CarPlayInputCapture.shared.note("重命名预设：\(preset.name) → \(name)")
+            }
+            self.reloadKeyTestPage()
+        })
+        var presenter: UIViewController = settingsNavigation?.topViewController ?? self
+        while let next = presenter.presentedViewController { presenter = next }
+        presenter.present(alert, animated: true)
+    }
+
     /// 把当前绑定存成预设，名字可改，同名覆盖。
     private func promptSavePreset() {
         let alert = UIAlertController(title: CWL("保存当前绑定为预设"),
@@ -4373,6 +4416,7 @@ extension ReceiverViewController {
         alert.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
         alert.addAction(UIAlertAction(title: CWL("清空"), style: .destructive) { [weak self] _ in
             KeyBindingStore.clear()
+            KeyBindingPresets.clearLastApplied()
             CarPlayInputCapture.isPinningEnabled = false
             CarPlayInputCapture.shared.note("恢复默认：已清空绑定并关闭音量重钉")
             self?.reloadKeyTestPage()
@@ -4383,17 +4427,46 @@ extension ReceiverViewController {
     }
 
     private func bindingRows() -> [SettingsRow] {
-        let keys = CarPlayInputCapture.shared.recentKeys
-        guard !keys.isEmpty else {
+        let captured = CarPlayInputCapture.shared.recentKeys
+        let capturedIDs = Set(captured.map(\.id))
+        let bindings = KeyBindingStore.all
+        func label(for id: String) -> String {
+            captured.first { $0.id == id }?.label ?? KeyBindingStore.label(for: id)
+        }
+        guard !bindings.isEmpty || !captured.isEmpty else {
             return [.info(CWL("已收到的键"), CWL("还没有（抓包为空）"))]
         }
-        return keys.map { key in
-            .control(key.label, icon: ("circle.dashed", .systemGray), self.bindingButton(for: key))
+
+        // 先列已绑定的键：套用预设后哪怕本次还没按过，也能立刻看到完整映射。
+        // 本次收到过的排在前面，打实心勾；没收到过的用空心圈和副标题标出来。
+        let boundIDs = bindings.keys.sorted { lhs, rhs in
+            let ls = capturedIDs.contains(lhs), rs = capturedIDs.contains(rhs)
+            if ls != rs { return ls }
+            return lhs < rhs
         }
+        var rows: [SettingsRow] = [
+            .info(CWL("当前绑定"), "\(bindings.count) 个键 · 本次已收到 \(bindings.keys.filter(capturedIDs.contains).count) 个"),
+        ]
+        for id in boundIDs {
+            let seen = capturedIDs.contains(id)
+            var row = SettingsRow.control(label(for: id),
+                                          icon: (seen ? "checkmark.circle.fill" : "circle.dashed", .systemGray),
+                                          bindingButton(id: id, label: label(for: id)))
+            row.subtitle = { seen ? CWL("本次已收到") : CWL("本次没收到 · 来自预设") }
+            rows.append(row)
+        }
+        // 再列本次收到但还没绑定的键。
+        for key in captured where bindings[key.id] == nil {
+            var row = SettingsRow.control(key.label, icon: ("circle.dashed", .systemGray),
+                                          bindingButton(id: key.id, label: key.label))
+            row.subtitle = { CWL("本次已收到 · 还没绑定") }
+            rows.append(row)
+        }
+        return rows
     }
 
-    private func bindingButton(for key: CarPlayInputCapture.CapturedKey) -> UIButton {
-        let current = KeyBindingStore.control(for: key.id)
+    private func bindingButton(id: String, label: String) -> UIButton {
+        let current = KeyBindingStore.control(for: id)
         var config = UIButton.Configuration.gray()
         config.cornerStyle = .capsule
         config.title = current?.title ?? CWL("未绑定")
@@ -4402,14 +4475,14 @@ extension ReceiverViewController {
         var items: [UIMenuElement] = CarPlayControl.allCases.map { control in
             UIAction(title: control.title, image: UIImage(systemName: control.symbol),
                      state: current == control ? .on : .off) { [weak self] _ in
-                KeyBindingStore.set(control, for: key.id)
-                CarPlayInputCapture.shared.note("绑定：\(key.label) → \(control.title)")
+                KeyBindingStore.set(control, for: id)
+                CarPlayInputCapture.shared.note("绑定：\(label) → \(control.title)")
                 self?.reloadKeyTestPage()
             }
         }
         items.append(UIAction(title: CWL("取消绑定"), attributes: .destructive) { [weak self] _ in
-            KeyBindingStore.set(nil, for: key.id)
-            CarPlayInputCapture.shared.note("解除绑定：\(key.label)")
+            KeyBindingStore.set(nil, for: id)
+            CarPlayInputCapture.shared.note("解除绑定：\(label)")
             self?.reloadKeyTestPage()
         })
         button.menu = UIMenu(children: items)
