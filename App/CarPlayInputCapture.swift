@@ -64,6 +64,105 @@ final class CarPlayInputCapture {
     /// 爆发内的判定：≥3 次且间隔小于这个值 → 认为按住了。
     static let holdRepeatWindow: TimeInterval = 0.45
 
+    // MARK: - 回环与刷屏防护
+
+    // 实车日志里出现过一次自激回环：抓到一条 AVRCP 后按「透传」发媒体键 HID，
+    // iOS 把这条 HID 投给「正在播放的应用」，而接管期间正在播放的就是我们自己，
+    // MPRemoteCommandCenter 再触发一次 → 又透传一次。一轮 33ms（正好是一次 HID 往返），
+    // 而且每代还会分裂出新的一条，几十秒后四路并行刷日志，主线程被拖死。
+    //
+    // 现在两道闸：能确认是自己发出去的回响就静默吃掉；同一键每秒超过上限也丢弃。
+    /// 刚发出去的媒体控制；同名命令在这个窗口内回来就算回响。
+    private var injectedAt: [CarPlayControl: Date] = [:]
+    /// 注入记录会被发送队列（后台）写、回响判定（命令回调线程不定）读，用锁护住。
+    private let echoLock = NSLock()
+    static let echoWindow: TimeInterval = 0.8
+    private var echoCount = 0
+    private var lastEchoReport = Date.distantPast
+
+    /// 同一键每秒最多放行这么多条，多的丢掉（车机蓝牙模块会几十赫兹重复上报同一个键）。
+    static let keyBurstLimit = 8
+    private struct KeyWindow {
+        var start: Date
+        var count: Int
+        var dropped: Int
+    }
+    private var keyWindows: [String: KeyWindow] = [:]
+
+    /// 透传发出媒体键后记一笔，用来识别它绕回来的那一声。
+    func noteInjectedMediaControl(_ control: CarPlayControl) {
+        guard Self.isMediaControl(control) else { return }
+        let stamp = Date()
+        echoLock.lock(); injectedAt[control] = stamp; echoLock.unlock()
+    }
+
+    /// 接管期间正在播放的就是自己，媒体键发出去只会绕回来，透传没有意义。
+    var isClaimingNowPlaying: Bool { nowPlaying }
+
+    private var lastPassThroughNotice = Date.distantPast
+    /// 透传被拦下时说一声，不然「按了没反应」很难查。最多 10 秒说一次。
+    func notePassThroughBlocked(_ label: String) {
+        let now = Date()
+        guard now.timeIntervalSince(lastPassThroughNotice) >= 10 else { return }
+        lastPassThroughNotice = now
+        line("\(label)：接管期间不向音乐透传（iOS 会把媒体键投回本机，自己咬自己）。要控音乐请先「暂停接管」")
+    }
+
+    private static func isMediaControl(_ control: CarPlayControl) -> Bool {
+        switch control {
+        case .playPause, .next, .previous: return true
+        default: return false
+        }
+    }
+
+    private static func mediaControl(forAVRCP name: String) -> CarPlayControl? {
+        switch name {
+        case "play", "pause", "togglePlayPause": return .playPause
+        case "nextTrack", "skipForward": return .next
+        case "previousTrack", "skipBackward": return .previous
+        default: return nil
+        }
+    }
+
+    /// 是我们自己刚发出去的控制回响吗？一次注入只回响一次，吃掉后清掉，避免吞掉下一次真按。
+    private func consumeEcho(_ name: String) -> Bool {
+        guard let control = Self.mediaControl(forAVRCP: name) else { return false }
+        let now = Date()
+        echoLock.lock()
+        let sentAt = injectedAt[control]
+        var echoed = false
+        if let sentAt {
+            injectedAt[control] = nil
+            echoed = now.timeIntervalSince(sentAt) < Self.echoWindow
+        }
+        if echoed { echoCount += 1 }
+        let shouldReport = echoed && now.timeIntervalSince(lastEchoReport) >= 3
+        if shouldReport { lastEchoReport = now; }
+        let count = echoCount
+        if shouldReport { echoCount = 0 }
+        echoLock.unlock()
+        // 回环本身不再逐条记日志（那正是刷屏的来源），最多每 3 秒汇总一行。
+        if shouldReport {
+            line("媒体键回环：忽略 \(count) 条自己发出的命令（接管期间 iOS 会把媒体键投回本机）")
+        }
+        return echoed
+    }
+
+    /// 每秒上限：超出的丢掉，等这一秒过去再补一行汇总。
+    private func admit(_ id: String, label: String, now: Date) -> Bool {
+        var window = keyWindows[id] ?? KeyWindow(start: now, count: 0, dropped: 0)
+        if now.timeIntervalSince(window.start) >= 1 {
+            if window.dropped > 0 { line("\(label)：忽略 \(window.dropped) 条重复上报") }
+            window = KeyWindow(start: now, count: 0, dropped: 0)
+        }
+        window.count += 1
+        keyWindows[id] = window
+        guard window.count > Self.keyBurstLimit else { return true }
+        window.dropped += 1
+        keyWindows[id] = window
+        return false
+    }
+
 
     /// 用户开关（默认开）。关掉后仍可手动「开始」，但下次启动投屏不会自动挂。
     static let enabledDefaultsKey = "keyCaptureEnabled"
@@ -116,6 +215,7 @@ final class CarPlayInputCapture {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let now = Date()
+            guard self.admit(id, label: label, now: now) else { return }
             var burst = self.bursts[id] ?? Burst(lastAt: now, count: 0, pending: nil, longFired: false)
             let gap = now.timeIntervalSince(burst.lastAt)
             // 隔得太久，算新的一轮。
@@ -238,6 +338,8 @@ final class CarPlayInputCapture {
         claimWatchdog?.invalidate(); claimWatchdog = nil
         bursts.values.forEach { $0.pending?.cancel() }
         bursts.removeAll()
+        keyWindows.removeAll()
+        echoLock.lock(); injectedAt.removeAll(); echoCount = 0; echoLock.unlock()
         player?.stop()
         player = nil
         if nowPlaying { nowPlaying = false; onClaimChanged?(false) }
@@ -268,6 +370,8 @@ final class CarPlayInputCapture {
             let token = command.addTarget { [weak self] event in
                 guard let self else { return .commandFailed }
                 var detail = ""
+                // 自己发出去的媒体键被系统投回来了，静默吃掉，别再透传一遍。
+                if self.consumeEcho(name) { return .success }
                 if let seek = event as? MPSeekCommandEvent {
                     // begin/end 是唯一能观测到"按住"的地方：FAST_FORWARD / REWIND。
                     detail = seek.type == .beginSeeking ? " begin（按住开始）" : " end（松开）"
@@ -332,8 +436,11 @@ final class CarPlayInputCapture {
 
     private func publishNowPlayingInfo() {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
-            MPMediaItemPropertyTitle: "CarWithin 抓包",
-            MPMediaItemPropertyArtist: "按键诊断",
+            // 接管期间这块会出现在锁屏、控制中心和车机的「正在播放」上，
+            // 写品牌名会让人以为在放我们的音频，所以直接写明状态。
+            MPMediaItemPropertyTitle: "按键接管中",
+            MPMediaItemPropertyArtist: "CarWithin",
+            MPMediaItemPropertyAlbumTitle: "车把按键 → CarPlay",
             MPMediaItemPropertyPlaybackDuration: 3600,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: 0,
             MPNowPlayingInfoPropertyPlaybackRate: 1.0,

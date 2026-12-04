@@ -416,6 +416,9 @@ final class NativeReceiver {
             switch action {
             case let .hid(device, _, report, release):
                 media.pressHID(device, report, release: release)
+                // 接管期间这条 HID 会被 iOS 投回本机自己的 MPRemoteCommandCenter，
+                // 记一笔就能认出那声回响，不至于再透传一次形成回环。
+                CarPlayInputCapture.shared.noteInjectedMediaControl(control)
             case .siri:
                 media.requestSiri()
             }

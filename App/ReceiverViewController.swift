@@ -326,6 +326,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var startupHintGeneration = UUID()
     private let connectionHelp = UILabel()
     private let logView = UITextView()
+    /// 日志面板的刷新已经排在路上了（合并高频日志，见 scheduleLogFlush）。
+    private var logFlushScheduled = false
     /// 按键抓包页的实时列表（弱引用：页面关了就不刷）。
     private weak var captureTextView: UITextView?
     /// 按键测试页，用来在绑定变化时局部 reload。
@@ -576,6 +578,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             // 没配动作的 ◀ ▶ ★ 照常切歌，别让音乐控制凭空消失。
             if KeyBindingStore.mediaPassthroughEnabled,
                let fallback = KeyBindingStore.passthroughControl(for: key.id) {
+                // 接管期间「正在播放的应用」就是本机，媒体键发出去只会绕回自己，
+                // 一轮 33ms 地自我激发，能活生生把界面刷死。所以这时候不发。
+                if CarPlayInputCapture.shared.isClaimingNowPlaying {
+                    CarPlayInputCapture.shared.notePassThroughBlocked(key.label)
+                    return
+                }
                 self.receiver.press(fallback, source: "透传 \(key.label)")
             }
         }
@@ -2607,13 +2615,28 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     private func log(_ message: String) {
         let timestamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-        lines.append("\(timestamp)  \(message)"); if lines.count > 800 { lines.removeFirst(lines.count - 800) }
-        if logView.window != nil {
-            logView.text = lines.joined(separator: "\n")
-            if !logView.text.isEmpty { logView.scrollRangeToVisible(NSRange(location: logView.text.utf16.count - 1, length: 1)) }
-        }
-        LocalDiagnosticLog.append("\(timestamp)  \(message)")
+        let line = "\(timestamp)  \(message)"
+        lines.append(line); if lines.count > 800 { lines.removeFirst(lines.count - 800) }
+        LocalDiagnosticLog.append(line)
         NSLog("[CarWithin] %@", message)
+        scheduleLogFlush()
+    }
+
+    // 车机重复上报或回环时日志一秒钟能来几十条，逐条重排整个 UITextView（800 行 join +
+    // scrollRangeToVisible 强制布局）会把主线程活活拖死。这里合并成每 0.3 秒刷一次。
+    private func scheduleLogFlush() {
+        guard !logFlushScheduled else { return }
+        logFlushScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.flushLogPanel() }
+    }
+
+    private func flushLogPanel() {
+        logFlushScheduled = false
+        guard logView.window != nil else { return }
+        logView.text = lines.joined(separator: "\n")
+        if !logView.text.isEmpty {
+            logView.scrollRangeToVisible(NSRange(location: logView.text.utf16.count - 1, length: 1))
+        }
     }
 }
 
