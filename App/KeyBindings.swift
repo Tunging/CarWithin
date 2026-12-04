@@ -5,30 +5,69 @@
 // 绑定立即生效，不需要重新打包或重启投屏。
 import Foundation
 
+/// 同一个物理键上的手势。目前只区分单击与双击：AVRCP 与音量通道都给不出按下/抬起，
+/// 所以拿不到长按；双击靠两次事件的时间间隔判定。
+enum KeyGesture: String, Codable, CaseIterable {
+    case single, double
+
+    var title: String {
+        switch self {
+        case .single: return "单击"
+        case .double: return "双击"
+        }
+    }
+
+    /// 存储键：单击沿用裸 keyID（旧数据直接兼容），双击加 `@double` 后缀。
+    func storageKey(_ keyID: String) -> String {
+        self == .single ? keyID : keyID + "@double"
+    }
+    static func baseKeyID(_ storageKey: String) -> String {
+        storageKey.hasSuffix("@double") ? String(storageKey.dropLast(7)) : storageKey
+    }
+}
+
 enum KeyBindingStore {
     private static let defaultsKey = "keyBindings"
 
     /// 键标识 → 动作。键标识由 CarPlayInputCapture 生成，例如 `avrcp.nextTrack`、`volume.up`，
     /// 或 `keyboard.82`、`gamepad.buttonA`。
+    /// 只含单击绑定（旧接口的语义），完整快照用 `raw`。
     static var all: [String: CarPlayControl] {
         guard let raw = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String] else { return [:] }
         return raw.compactMapValues(CarPlayControl.init(rawValue:))
+            .filter { $0.key.hasSuffix("@double") == false }
     }
 
-    static func control(for keyID: String) -> CarPlayControl? {
-        guard let name = UserDefaults.standard.dictionary(forKey: defaultsKey)?[keyID] as? String else { return nil }
+    /// 某个键的全部手势绑定，用来渲染一行里的「单击 / 双击」。
+    static func gestures(for keyID: String) -> [KeyGesture] {
+        KeyGesture.allCases.filter { control(for: keyID, gesture: $0) != nil }
+    }
+
+    static func control(for keyID: String, gesture: KeyGesture = .single) -> CarPlayControl? {
+        guard let name = UserDefaults.standard.dictionary(forKey: defaultsKey)?[gesture.storageKey(keyID)] as? String else { return nil }
         return CarPlayControl(rawValue: name)
     }
 
-    /// nil 表示取消这个键的绑定。
-    static func set(_ control: CarPlayControl?, for keyID: String) {
+    /// nil 表示取消这个键在这个手势上的绑定。
+    static func set(_ control: CarPlayControl?, for keyID: String, gesture: KeyGesture = .single) {
         var raw = (UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String]) ?? [:]
+        let storage = gesture.storageKey(keyID)
         if let control {
-            raw[keyID] = control.rawValue
+            raw[storage] = control.rawValue
         } else {
-            raw.removeValue(forKey: keyID)
+            raw.removeValue(forKey: storage)
         }
         UserDefaults.standard.set(raw, forKey: defaultsKey)
+    }
+
+    /// 这个键上有没有绑双击——决定单击要不要等窗口。
+    static func hasDouble(for keyID: String) -> Bool {
+        control(for: keyID, gesture: .double) != nil
+    }
+
+    /// 绑定了动作的物理键个数（同一键的单击与双击只算一个）。
+    static var boundKeyCount: Int {
+        Set(all.keys.map(KeyGesture.baseKeyID)).count
     }
 
     static func clear() {
@@ -77,7 +116,8 @@ struct KeyBindingPreset: Codable, Identifiable, Equatable {
     var volumePin: Bool
 
     var id: String { name }
-    var controlCount: Int { bindings.count }
+    /// 方案里覆盖的物理键数（单击与双击算同一个键）。
+    var controlCount: Int { Set(bindings.keys.map(KeyGesture.baseKeyID)).count }
 }
 
 enum KeyBindingPresets {

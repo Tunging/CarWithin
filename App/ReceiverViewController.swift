@@ -565,9 +565,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         // 绑定层：抓到的物理键 → 现场选定的 CarPlay 动作，立即生效。
         CarPlayInputCapture.shared.onKey = { [weak self] key in
-            guard let self, let control = KeyBindingStore.control(for: key.id) else { return }
+            guard let self, let control = KeyBindingStore.control(for: key.id, gesture: key.gesture) else { return }
+            let label = key.gesture == .double ? "\(key.label)（双击）" : key.label
             for _ in 0..<key.repeats {
-                self.receiver.press(control, source: "绑定 \(key.label)")
+                self.receiver.press(control, source: "绑定 \(label)")
             }
         }
         title = "CarWithin"
@@ -4250,7 +4251,7 @@ extension ReceiverViewController {
                         self.promptSavePreset()
                     },
                 ]),
-                SettingsSection(CWL("每个键现在绑的是什么"), footer: CWL("套用预设后，方案里的键会先列出来——哪怕本次还没按过。实心勾 = 本次已收到，空心圈 = 本次没收到。点右侧按钮可以改动作，改完立即生效，不用重打包、不用重启投屏。一个键都没收到时，先去「按键抓包」页确认通道是否就位。"), self.bindingRows()),
+                SettingsSection(CWL("每个键现在绑的是什么"), footer: CWL("套用预设后，方案里的键会先列出来——哪怕本次还没按过。实心勾 = 本次已收到，空心圈 = 本次没收到。点右侧按钮改动作，菜单里分「单击」和「双击」两组，同一键可以各绑一个。绑了双击的键，单击会等 0.28 秒确认不是双击才发出，没绑双击的键零延迟。"), self.bindingRows()),
                 SettingsSection([
                     .page(CWL("按键抓包"), icon: ("hand.tap.fill", .systemIndigo)) { [unowned self] in self.keyCapturePage() },
                 ]),
@@ -4429,34 +4430,39 @@ extension ReceiverViewController {
     private func bindingRows() -> [SettingsRow] {
         let captured = CarPlayInputCapture.shared.recentKeys
         let capturedIDs = Set(captured.map(\.id))
-        let bindings = KeyBindingStore.all
+        let boundIDs = Set(KeyBindingStore.raw.keys.map(KeyGesture.baseKeyID))
         func label(for id: String) -> String {
             captured.first { $0.id == id }?.label ?? KeyBindingStore.label(for: id)
         }
-        guard !bindings.isEmpty || !captured.isEmpty else {
+        guard !boundIDs.isEmpty || !captured.isEmpty else {
             return [.info(CWL("已收到的键"), CWL("还没有（抓包为空）"))]
         }
 
         // 先列已绑定的键：套用预设后哪怕本次还没按过，也能立刻看到完整映射。
         // 本次收到过的排在前面，打实心勾；没收到过的用空心圈和副标题标出来。
-        let boundIDs = bindings.keys.sorted { lhs, rhs in
+        let orderedIDs = boundIDs.sorted { lhs, rhs in
             let ls = capturedIDs.contains(lhs), rs = capturedIDs.contains(rhs)
             if ls != rs { return ls }
             return lhs < rhs
         }
         var rows: [SettingsRow] = [
-            .info(CWL("当前绑定"), "\(bindings.count) 个键 · 本次已收到 \(bindings.keys.filter(capturedIDs.contains).count) 个"),
+            .info(CWL("当前绑定"), "\(boundIDs.count) 个键 · 本次已收到 \(boundIDs.filter(capturedIDs.contains).count) 个"),
         ]
-        for id in boundIDs {
+        for id in orderedIDs {
             let seen = capturedIDs.contains(id)
+            let doubleTitle = KeyBindingStore.control(for: id, gesture: .double)?.title
             var row = SettingsRow.control(label(for: id),
                                           icon: (seen ? "checkmark.circle.fill" : "circle.dashed", .systemGray),
                                           bindingButton(id: id, label: label(for: id)))
-            row.subtitle = { seen ? CWL("本次已收到") : CWL("本次没收到 · 来自预设") }
+            row.subtitle = {
+                let state = seen ? CWL("本次已收到") : CWL("本次没收到 · 来自预设")
+                guard let doubleTitle else { return state }
+                return state + " · 双击 " + doubleTitle
+            }
             rows.append(row)
         }
         // 再列本次收到但还没绑定的键。
-        for key in captured where bindings[key.id] == nil {
+        for key in captured where !boundIDs.contains(key.id) {
             var row = SettingsRow.control(key.label, icon: ("circle.dashed", .systemGray),
                                           bindingButton(id: key.id, label: key.label))
             row.subtitle = { CWL("本次已收到 · 还没绑定") }
@@ -4466,27 +4472,45 @@ extension ReceiverViewController {
     }
 
     private func bindingButton(id: String, label: String) -> UIButton {
-        let current = KeyBindingStore.control(for: id)
+        let single = KeyBindingStore.control(for: id)
+        let double = KeyBindingStore.control(for: id, gesture: .double)
         var config = UIButton.Configuration.gray()
         config.cornerStyle = .capsule
-        config.title = current?.title ?? CWL("未绑定")
+        if let single {
+            config.title = single.title
+        } else if let double {
+            config.title = "双击 " + double.title
+        } else {
+            config.title = CWL("未绑定")
+        }
         let button = UIButton(configuration: config)
         button.showsMenuAsPrimaryAction = true
+        button.menu = UIMenu(children: [
+            UIMenu(title: CWL("单击"), options: .displayInline, children: gestureItems(id: id, label: label, gesture: .single)),
+            UIMenu(title: CWL("双击"), children: gestureItems(id: id, label: label, gesture: .double)),
+        ])
+        return button
+    }
+
+    /// 一个手势下可选的 10 个动作（+ 取消绑定）。
+    private func gestureItems(id: String, label: String, gesture: KeyGesture) -> [UIMenuElement] {
+        let current = KeyBindingStore.control(for: id, gesture: gesture)
         var items: [UIMenuElement] = CarPlayControl.allCases.map { control in
             UIAction(title: control.title, image: UIImage(systemName: control.symbol),
                      state: current == control ? .on : .off) { [weak self] _ in
-                KeyBindingStore.set(control, for: id)
-                CarPlayInputCapture.shared.note("绑定：\(label) → \(control.title)")
+                KeyBindingStore.set(control, for: id, gesture: gesture)
+                CarPlayInputCapture.shared.note("绑定：\(label) \(gesture.title) → \(control.title)")
                 self?.reloadKeyTestPage()
             }
         }
-        items.append(UIAction(title: CWL("取消绑定"), attributes: .destructive) { [weak self] _ in
-            KeyBindingStore.set(nil, for: id)
-            CarPlayInputCapture.shared.note("解除绑定：\(label)")
-            self?.reloadKeyTestPage()
-        })
-        button.menu = UIMenu(children: items)
-        return button
+        if current != nil {
+            items.append(UIAction(title: CWL("取消绑定"), attributes: .destructive) { [weak self] _ in
+                KeyBindingStore.set(nil, for: id, gesture: gesture)
+                CarPlayInputCapture.shared.note("解除绑定：\(label) \(gesture.title)")
+                self?.reloadKeyTestPage()
+            })
+        }
+        return items
     }
 
     private func reloadKeyTestPage() {

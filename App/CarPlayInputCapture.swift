@@ -30,6 +30,8 @@ final class CarPlayInputCapture {
         let label: String
         /// 一次事件应该连发几次（音量键一次跳 2 步就是 2）。
         let repeats: Int
+        /// 这次是单击还是双击（双击由本文件按时间窗口判定）。
+        let gesture: KeyGesture
         var at: Date
     }
 
@@ -49,6 +51,11 @@ final class CarPlayInputCapture {
     /// 我们自己重钉导致的音量回调，用来避掉重复计数。
     private var expectedPin: Float?
     private var pinFailedLogged = false
+    /// 双击判定：每个键上一次按下的时刻 + 还在等窗口的那次单击。
+    private struct TapState { var lastAt: Date; var pending: DispatchWorkItem? }
+    private var tapStates: [String: TapState] = [:]
+    /// 双击窗口。窗口内第二次按下算双击；只有绑了双击的键才会等这个窗口。
+    static let doubleTapWindow: TimeInterval = 0.28
 
     /// 用户开关（默认开）。关掉后仍可手动「开始」，但下次启动投屏不会自动挂。
     static let enabledDefaultsKey = "keyCaptureEnabled"
@@ -95,17 +102,43 @@ final class CarPlayInputCapture {
 
     /// 记录一次可绑定的物理键（主线程）。同一键只保留最新一条。
     /// `repeats` 用来表达音量键的"一次跳了 n 步"：绑定层会连发 n 次。
+    /// 同一个键上如果绑了双击，单击会等一个窗口再提交，避免"单击 + 双击"连发两次动作。
     private func key(_ id: String, source: String, label: String, repeats: Int = 1) {
-        let captured = CapturedKey(id: id, source: source, label: label,
-                                   repeats: max(1, min(repeats, 4)), at: Date())
+        let repeats = max(1, min(repeats, 4))
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.recentKeys.removeAll { $0.id == id }
-            self.recentKeys.insert(captured, at: 0)
-            if self.recentKeys.count > 40 { self.recentKeys.removeLast(self.recentKeys.count - 40) }
-            self.onKey?(captured)
-            self.onKeysChanged?()
+            let now = Date()
+            // 没绑双击的键直接发，零延迟。
+            guard KeyBindingStore.hasDouble(for: id) else {
+                self.tapStates[id] = TapState(lastAt: now, pending: nil)
+                self.emit(id: id, source: source, label: label, repeats: repeats, gesture: .single)
+                return
+            }
+            if let state = self.tapStates[id], now.timeIntervalSince(state.lastAt) < Self.doubleTapWindow {
+                state.pending?.cancel()
+                self.tapStates[id] = nil
+                self.emit(id: id, source: source, label: label, repeats: repeats, gesture: .double)
+                return
+            }
+            // 第一次按下：先挂着，窗口过去还没人跟上就算单击。
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.tapStates[id] = nil
+                self.emit(id: id, source: source, label: label, repeats: repeats, gesture: .single)
+            }
+            self.tapStates[id] = TapState(lastAt: now, pending: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.doubleTapWindow, execute: work)
         }
+    }
+
+    private func emit(id: String, source: String, label: String, repeats: Int, gesture: KeyGesture) {
+        let captured = CapturedKey(id: id, source: source, label: label,
+                                   repeats: repeats, gesture: gesture, at: Date())
+        recentKeys.removeAll { $0.id == id }
+        recentKeys.insert(captured, at: 0)
+        if recentKeys.count > 40 { recentKeys.removeLast(recentKeys.count - 40) }
+        onKey?(captured)
+        onKeysChanged?()
     }
 
     /// 硬件键盘的按键由 ReceiverViewController.pressesBegan 转进来。
@@ -156,6 +189,8 @@ final class CarPlayInputCapture {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
         claimWatchdog?.invalidate(); claimWatchdog = nil
+        tapStates.values.forEach { $0.pending?.cancel() }
+        tapStates.removeAll()
         player?.stop()
         player = nil
         if nowPlaying { nowPlaying = false; onClaimChanged?(false) }
