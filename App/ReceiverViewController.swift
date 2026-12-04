@@ -566,10 +566,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // 绑定层：抓到的物理键 → 现场选定的 CarPlay 动作，立即生效。
         CarPlayInputCapture.shared.onKey = { [weak self] key in
             guard let self else { return }
-            guard let control = KeyBindingStore.control(for: key.id, gesture: key.gesture) else { return }
-            let label = key.gesture == .single ? key.label : "\(key.label)（\(key.gesture.title)）"
-            for _ in 0..<key.repeats {
-                self.receiver.press(control, source: "绑定 \(label)")
+            if let control = KeyBindingStore.control(for: key.id, gesture: key.gesture) {
+                let label = key.gesture == .single ? key.label : "\(key.label)（\(key.gesture.title)）"
+                for _ in 0..<key.repeats {
+                    self.receiver.press(control, source: "绑定 \(label)")
+                }
+                return
+            }
+            // 没配动作的 ◀ ▶ ★ 照常切歌，别让音乐控制凭空消失。
+            if KeyBindingStore.mediaPassthroughEnabled,
+               let fallback = KeyBindingStore.passthroughControl(for: key.id) {
+                self.receiver.press(fallback, source: "透传 \(key.label)")
             }
         }
         title = "CarWithin"
@@ -4210,6 +4217,13 @@ extension ReceiverViewController {
                     .info(CWL("音量重钉"), CarPlayInputCapture.shared.volumePinStatus),
                 ]),
                 SettingsSection(CWL("实时记录"), footer: CWL("只保留最近 400 条。完整内容在「日志」页和导出的诊断文件里。"), [.view(list)]),                SettingsSection([
+                    .action(CWL("暂停接管，交还音乐（本次投屏）"), icon: ("pause.circle.fill", .systemPink), detail: {
+                        CarPlayInputCapture.shared.isRunning ? CWL("正在占用 Now Playing") : CWL("已暂停")
+                    }) { [unowned self] in
+                        CarPlayInputCapture.shared.note("手动暂停接管：本次投屏不再抢 Now Playing（下次启动投屏自动恢复）")
+                        CarPlayInputCapture.shared.end()
+                        self.reloadCapturePage()
+                    },
                     .page(CWL("按键测试（直接发送 / 现场绑定）"), icon: ("keyboard.fill", .systemIndigo)) { [unowned self] in
                         self.keyTestPage()
                     },
@@ -4251,8 +4265,17 @@ extension ReceiverViewController {
                     .action(CWL("保存当前绑定为预设…"), icon: ("square.and.arrow.down.fill", .systemBlue)) { [unowned self] in
                         self.promptSavePreset()
                     },
+                    .action(CWL("补回内置方案"), icon: ("arrow.down.circle.fill", .systemTeal), detail: { [weak self] in
+                        guard self != nil else { return nil }
+                        let missing = KeyBindingPresets.builtIns.filter { !KeyBindingPresets.presets.contains($0) }.count
+                        return missing == 0 ? CWL("都已存在") : "缺 \(missing) 个"
+                    }) { [unowned self] in
+                        let added = KeyBindingPresets.addMissingBuiltIns()
+                        CarPlayInputCapture.shared.note(added == 0 ? "内置方案都已存在" : "补回 \(added) 个内置方案")
+                        self.reloadKeyTestPage()
+                    },
                 ]),
-                SettingsSection(CWL("每个动作绑在哪个键上"), footer: CWL("左边是 10 个动作，右边是它现在用的「手势 + 按键」。点一行改：先选按键，再选手势（单击 / 双击 / 长按）。一个动作只保留一个绑定，改绑会自动清掉旧的。绑了双击或长按的键，单击会等 0.28 秒确认不是双击才发出；两样都没绑的键零延迟。AVRCP 的 ◀▶★ 一次按下只来一条，长按在它们上面不会触发。"), self.actionRows()),
+                SettingsSection(CWL("每个动作绑在哪个键上"), footer: CWL("左边是 10 个动作，右边是它现在用的「手势 + 按键」。点一行改：先选按键，再选手势（单击 / 双击 / 长按）。一个动作只保留一个绑定，改绑会自动清掉旧的。绑了双击或长按的键，单击会等 0.28 秒确认不是双击才发出；两样都没绑的键零延迟。AVRCP 的 ◀▶★ 一次按下只来一条，长按在它们上面不会触发。"), self.passthroughRow() + self.actionRows()),
                 SettingsSection([
                     .page(CWL("按键抓包"), icon: ("hand.tap.fill", .systemIndigo)) { [unowned self] in self.keyCapturePage() },
                 ]),
@@ -4438,6 +4461,18 @@ extension ReceiverViewController {
                 self?.chooseKey(for: control)
             }
         }
+    }
+
+    /// 未绑定键的媒体透传开关（A）。
+    private func passthroughRow() -> [SettingsRow] {
+        let toggle = UISwitch()
+        toggle.isOn = KeyBindingStore.mediaPassthroughEnabled
+        toggle.accessibilityLabel = CWL("未绑定的媒体键照常切歌")
+        toggle.addAction(UIAction { _ in
+            KeyBindingStore.mediaPassthroughEnabled = toggle.isOn
+            CarPlayInputCapture.shared.note(toggle.isOn ? "未绑定的媒体键：照常切歌" : "未绑定的媒体键：静默")
+        }, for: .valueChanged)
+        return [.control(CWL("未绑定的 ◀ ▶ ★ 照常切歌"), icon: ("music.note", .systemPink), toggle)]
     }
 
     private func bindingText(for control: CarPlayControl) -> String {

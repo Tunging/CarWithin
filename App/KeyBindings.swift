@@ -145,6 +145,26 @@ enum KeyBindingStore {
         UserDefaults.standard.set(raw.filter { CarPlayControl(rawValue: $0.value) != nil }, forKey: defaultsKey)
     }
 
+    // MARK: 未绑定时的媒体键透传
+
+    private static let passthroughKey = "mediaPassthroughEnabled"
+    /// 没配导航动作的 ◀ ▶ ★ 是否照常切歌（默认开）。关掉就是彻底静默。
+    static var mediaPassthroughEnabled: Bool {
+        get { (UserDefaults.standard.object(forKey: passthroughKey) as? Bool) ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: passthroughKey) }
+    }
+
+    /// AVRCP 键对应的媒体动作：把车把还原成"普通媒体键"。
+    /// 不含 seek / fast-forward：按住那种会连发，透传会刷屏。
+    static func passthroughControl(for keyID: String) -> CarPlayControl? {
+        switch keyID {
+        case "avrcp.previousTrack", "avrcp.skipBackward": return .previous
+        case "avrcp.nextTrack", "avrcp.skipForward": return .next
+        case "avrcp.play", "avrcp.pause", "avrcp.togglePlayPause": return .playPause
+        default: return nil
+        }
+    }
+
     /// 键标识的可读名字。预设里的键本次可能还没按过，没有现成的 label，用这个兜底。
     static func label(for keyID: String) -> String {
         if keyID.hasPrefix("avrcp.") { return "AVRCP " + keyID.dropFirst(6) }
@@ -185,15 +205,29 @@ enum KeyBindingPresets {
     private static let defaultsKey = "keyBindingPresets"
     private static let seededKey = "keyBindingPresetsSeeded"
 
-    /// 首次启动预置的一套方案：按 CFMOTO 150 AURA + 春风 5 寸的实测键位写。
-    /// ◀ 返回 · ▶ 主页 · ★ 选择 · ▲ 上一项 · ▼ 下一项（音量重钉打开）。
-    static let builtIn = KeyBindingPreset(name: "5 键（实测推荐）", bindings: [
+    /// 内置方案之一：纯导航。◀ 返回 · ▶ 主页 · ★ 选择 · ▲ 上一项 · ▼ 下一项。
+    /// 键位按 CFMOTO 150 AURA + 春风 5 寸的实测结果写。
+    static let builtIn = KeyBindingPreset(name: "5 键（导航优先）", bindings: [
         "avrcp.previousTrack": CarPlayControl.back.rawValue,
         "avrcp.nextTrack": CarPlayControl.home.rawValue,
         "avrcp.togglePlayPause": CarPlayControl.select.rawValue,
         "volume.up": CarPlayControl.knobPrevious.rawValue,
         "volume.down": CarPlayControl.knobNext.rawValue,
     ], volumePin: true)
+
+    /// 内置方案之二：导航 + 双击唱歌。单击做导航，双击顺手切歌，不用切方案。
+    static let navAndMusic = KeyBindingPreset(name: "导航 + 双击音乐", bindings: [
+        "avrcp.previousTrack": CarPlayControl.back.rawValue,
+        "avrcp.nextTrack": CarPlayControl.home.rawValue,
+        "avrcp.togglePlayPause": CarPlayControl.select.rawValue,
+        "avrcp.previousTrack@double": CarPlayControl.previous.rawValue,
+        "avrcp.nextTrack@double": CarPlayControl.next.rawValue,
+        "avrcp.togglePlayPause@double": CarPlayControl.playPause.rawValue,
+        "volume.up": CarPlayControl.knobPrevious.rawValue,
+        "volume.down": CarPlayControl.knobNext.rawValue,
+    ], volumePin: true)
+
+    static var builtIns: [KeyBindingPreset] { [builtIn, navAndMusic] }
 
     static var presets: [KeyBindingPreset] {
         get {
@@ -206,12 +240,25 @@ enum KeyBindingPresets {
         }
     }
 
-    /// 只在第一次运行、且一条预设都没有时种入内置方案。
+    /// 首次运行种入内置方案。
     static func seedIfNeeded() {
         guard !UserDefaults.standard.bool(forKey: seededKey) else { return }
         UserDefaults.standard.set(true, forKey: seededKey)
         guard presets.isEmpty else { return }
-        presets = [builtIn]
+        presets = builtIns
+    }
+
+    /// 把缺的内置方案补回来（删过或老版本升级用），返回补了几个。
+    @discardableResult
+    static func addMissingBuiltIns() -> Int {
+        var list = presets
+        var added = 0
+        for preset in builtIns where !list.contains(where: { $0.name == preset.name }) {
+            list.append(preset)
+            added += 1
+        }
+        if added > 0 { presets = list }
+        return added
     }
 
     /// 把当前绑定存成预设（同名覆盖），返回最终用的名字。
