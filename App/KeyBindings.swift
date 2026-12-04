@@ -40,6 +40,14 @@ enum KeyGesture: String, Codable, CaseIterable {
         }
         return storageKey
     }
+
+    /// 从存储键反推手势（没有后缀就是单击）。
+    static func from(storageKey: String) -> KeyGesture {
+        for gesture in KeyGesture.allCases {
+            if let suffix = gesture.storageSuffix, storageKey.hasSuffix(suffix) { return gesture }
+        }
+        return .single
+    }
 }
 
 enum KeyBindingStore {
@@ -86,6 +94,36 @@ enum KeyBindingStore {
     /// 单击需要等窗口吗：绑了双击或长按就得等，否则零延迟。
     static func needsHoldWindow(for keyID: String) -> Bool {
         hasDouble(for: keyID) || hasLong(for: keyID)
+    }
+
+    /// 某个动作现在绑在哪个键的哪个手势上（一个动作只保留一个绑定）。
+    static func binding(for control: CarPlayControl) -> (keyID: String, gesture: KeyGesture)? {
+        for (storage, name) in raw where CarPlayControl(rawValue: name) == control {
+            return (KeyGesture.baseKeyID(storage), KeyGesture.from(storageKey: storage))
+        }
+        return nil
+    }
+
+    /// 把动作绑到某个键的手势上；同一个动作之前的绑定会被清掉（一个动作只留一个）。
+    static func assign(_ control: CarPlayControl, to keyID: String, gesture: KeyGesture) {
+        var next = raw.filter { CarPlayControl(rawValue: $0.value) != control }
+        next[gesture.storageKey(keyID)] = control.rawValue
+        replaceAll(next)
+    }
+
+    /// 取消某个动作的全部绑定。
+    static func clearBinding(for control: CarPlayControl) {
+        replaceAll(raw.filter { CarPlayControl(rawValue: $0.value) != control })
+    }
+
+    /// 可选的按键：已知的固定五个 + 已绑定的 + 本次抓到的，去重后固定键排前面。
+    static var availableKeyIDs: [String] {
+        let builtIn = ["volume.up", "volume.down", "avrcp.previousTrack", "avrcp.nextTrack", "avrcp.togglePlayPause"]
+        var ids = Set(builtIn)
+        ids.formUnion(raw.keys.map(KeyGesture.baseKeyID))
+        ids.formUnion(CarPlayInputCapture.shared.recentKeys.map(\.id))
+        let rest = ids.subtracting(builtIn).sorted { label(for: $0) < label(for: $1) }
+        return builtIn.filter(ids.contains) + rest
     }
 
     /// 绑定了动作的物理键个数（同一键的单击与双击只算一个）。
